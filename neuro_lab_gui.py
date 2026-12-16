@@ -45,14 +45,23 @@ from PySide6.QtWidgets import (
 )
 
 try:
+    import numpy as np
+except ImportError:
+    np = None
+
+try:
     from brainflow.board_shim import BoardShim, BrainFlowInputParams, BoardIds
     from brainflow.board_shim import BrainFlowError
+    from brainflow.data_filter import DataFilter, FilterTypes, NoiseTypes
     from serial.tools import list_ports
 except ImportError:
     BoardShim = None
     BrainFlowInputParams = None
     BoardIds = None
     BrainFlowError = Exception
+    DataFilter = None
+    FilterTypes = None
+    NoiseTypes = None
     list_ports = None
 
 
@@ -67,6 +76,8 @@ BOARD_OPTIONS = {
     "OpenBCI Cyton + Daisy (16-channel)": ("CYTON_DAISY_BOARD", 2),
     "OpenBCI Ganglion (4-channel)": ("GANGLION_BOARD", 1),
 }
+
+SCALE_OPTIONS_UV = ["Auto", "±50 µV", "±100 µV", "±200 µV", "±500 µV"]
 
 APP_TITLE = "OPENBCI EEG / EMG ACQUISITION"
 
@@ -99,6 +110,7 @@ class BoardWorker(QObject):
         self.running = True
         self.board = None
         self.board_id = None
+        self.sampling_rate = 250
         self.eeg_channels: list[int] = []
         self.recording = False
         self.csv_file = None
@@ -151,6 +163,10 @@ class BoardWorker(QObject):
                 self.eeg_channels = list(BoardShim.get_eeg_channels(self.board_id))
             except Exception:
                 self.eeg_channels = []
+            try:
+                self.sampling_rate = int(BoardShim.get_sampling_rate(self.board_id))
+            except Exception:
+                self.sampling_rate = 250
         except Exception:
             try:
                 if self.board.is_prepared():
@@ -180,6 +196,42 @@ class BoardWorker(QObject):
         self.recording_started.emit(str(self.data_path))
         self.status.emit("Recording raw board data", "success")
 
+    def _filter_display_rows(self, raw_eeg):
+        """OpenBCI GUI-style display filtering (bandpass + 60 Hz notch) on a copy only."""
+        if np is None or DataFilter is None or FilterTypes is None or NoiseTypes is None:
+            return raw_eeg[:, ::4].tolist()
+
+        arr = np.array(raw_eeg, dtype=np.float64, copy=True)
+        if arr.ndim != 2 or arr.shape[1] < 16 or self.sampling_rate <= 0:
+            return arr[:, ::4].tolist()
+
+        for row_idx in range(arr.shape[0]):
+            ch_vec = np.ascontiguousarray(arr[row_idx])
+            try:
+                DataFilter.perform_bandpass(
+                    ch_vec,
+                    self.sampling_rate,
+                    0.5,
+                    45.0,
+                    2,
+                    FilterTypes.BUTTERWORTH.value,
+                    0.0,
+                )
+            except Exception:
+                # Fallback to simple zero-centered copy if buffer is too short for filter order
+                ch_vec = ch_vec - np.mean(ch_vec)
+            try:
+                DataFilter.remove_environmental_noise(
+                    ch_vec,
+                    self.sampling_rate,
+                    NoiseTypes.SIXTY.value,
+                )
+            except Exception:
+                pass
+            arr[row_idx] = ch_vec
+
+        return arr[:, ::4].tolist()
+
     def _drain_board_data(self):
         if self.board is None:
             return
@@ -195,7 +247,7 @@ class BoardWorker(QObject):
                 if self.eeg_channels:
                     valid_chs = [ch for ch in self.eeg_channels if ch < data.shape[0]]
                     if valid_chs:
-                        chunk = data[valid_chs, ::4].tolist()
+                        chunk = self._filter_display_rows(data[valid_chs])
                         self.samples_received.emit(chunk)
         except Exception as exc:
             self.error.emit(f"Board data read failed: {exc}")
@@ -303,7 +355,7 @@ class CountdownRing(QFrame):
 
 
 class DemoWaveform(QFrame):
-    """Multi-channel trace viewer supporting custom labels and hardware/demo modes."""
+    """Multi-channel trace viewer supporting custom labels and OpenBCI-style uV scaling."""
 
     PALETTE = [
         "#55d4df", "#78dca7", "#e8bd70", "#b69be8",
@@ -317,11 +369,25 @@ class DemoWaveform(QFrame):
         self.labels = [f"CH {i + 1}" for i in range(self.num_channels)]
         self.samples = [[] for _ in range(self.num_channels)]
         self.hardware_mode = False
+        self.scale_mode = "Auto"
         self._update_height()
 
     def _update_height(self):
-        per_ch = 44 if self.num_channels <= 8 else 34
-        self.setMinimumHeight(max(220, 36 + self.num_channels * per_ch))
+        per_ch = 50 if self.num_channels <= 8 else 38
+        self.setMinimumHeight(max(260, 40 + self.num_channels * per_ch))
+
+    def set_scale_mode(self, mode: str):
+        self.scale_mode = mode
+        self.update()
+
+    def _fixed_uv_half_span(self) -> Optional[float]:
+        mapping = {
+            "±50 µV": 50.0,
+            "±100 µV": 100.0,
+            "±200 µV": 200.0,
+            "±500 µV": 500.0,
+        }
+        return mapping.get(self.scale_mode)
 
     def set_channels(self, labels: list[str], hardware_mode: bool = False):
         self.labels = labels if labels else ["CH 1"]
@@ -384,54 +450,63 @@ class DemoWaveform(QFrame):
                 return
 
             top_offset = 24.0
-            lane_h = max(18.0, (rect.height() - top_offset) / max(1, self.num_channels))
+            lane_h = max(20.0, (rect.height() - top_offset) / max(1, self.num_channels))
 
             max_label_len = max((len(lbl) for lbl in self.labels), default=4)
             label_col_w = min(130.0, max(58.0, max_label_len * 8.0 + 14.0))
             trace_left = rect.left() + label_col_w
             trace_w = max(40.0, rect.right() - trace_left)
+            fixed_uv = self._fixed_uv_half_span()
 
             for channel in range(self.num_channels):
                 color = QColor(self.PALETTE[channel % len(self.PALETTE)])
-                ymid = rect.top() + top_offset + channel * lane_h + lane_h / 2.0
+                lane_top = rect.top() + top_offset + channel * lane_h
+                lane_bottom = lane_top + lane_h
+                ymid = lane_top + lane_h / 2.0
 
+                # Lane baseline (0 uV after bandpass filtering)
                 painter.setPen(QPen(QColor("#233942"), 1))
                 painter.drawLine(int(trace_left), int(ymid), int(rect.right()), int(ymid))
 
                 lbl = self.labels[channel] if channel < len(self.labels) else f"CH {channel + 1}"
                 painter.setPen(QPen(color, 1))
                 painter.drawText(
-                    QRectF(rect.left(), ymid - lane_h / 2.0, label_col_w - 8.0, lane_h),
+                    QRectF(rect.left(), lane_top, label_col_w - 8.0, lane_h),
                     Qt.AlignLeft | Qt.AlignVCenter,
                     lbl,
                 )
 
                 values = self.samples[channel]
                 if len(values) > 1:
-                    if self.hardware_mode:
-                        window = values[-150:]
-                        dc_offset = sum(window) / len(window)
-                        centered = [v - dc_offset for v in values]
-                        peak = max((abs(v - dc_offset) for v in window), default=1.0)
-                        scale = (lane_h * 0.38) / max(peak, 5.0)
+                    if fixed_uv is not None:
+                        half_span = fixed_uv
+                    elif self.hardware_mode:
+                        # Bandpass filter centers around 0 uV; use a steady peak floor of 100 uV
+                        # so quiet channels never blow up gain.
+                        window_abs = sorted(abs(v) for v in values[-200:])
+                        p95_idx = min(len(window_abs) - 1, int(0.95 * (len(window_abs) - 1)))
+                        half_span = max(window_abs[p95_idx], 100.0)
                     else:
-                        centered = values
-                        scale = lane_h * 0.36
+                        half_span = 1.0
+
+                    # Keep signal excursion strictly inside +/- 40% of lane height so lanes never touch
+                    scale = (lane_h * 0.40) / max(half_span, 1e-6)
+                    pad = 2.0
+                    min_y = lane_top + pad
+                    max_y = lane_bottom - pad
 
                     pen = QPen(color, 1.5)
                     pen.setCapStyle(Qt.RoundCap)
                     pen.setJoinStyle(Qt.RoundJoin)
                     painter.setPen(pen)
 
-                    n = len(centered)
+                    n = len(values)
                     step_x = trace_w / max(1, n - 1)
                     for idx in range(n - 1):
                         x1 = trace_left + idx * step_x
-                        y1 = ymid - centered[idx] * scale
+                        y1 = max(min_y, min(max_y, ymid - values[idx] * scale))
                         x2 = trace_left + (idx + 1) * step_x
-                        y2 = ymid - centered[idx + 1] * scale
-                        y1 = max(rect.top() + top_offset, min(rect.bottom(), y1))
-                        y2 = max(rect.top() + top_offset, min(rect.bottom(), y2))
+                        y2 = max(min_y, min(max_y, ymid - values[idx + 1] * scale))
                         painter.drawLine(int(x1), int(y1), int(x2), int(y2))
         finally:
             painter.end()
@@ -602,7 +677,6 @@ class MainWindow(QMainWindow):
         row.addLayout(col2)
         left_layout.addLayout(row)
 
-        # Dynamic channel labels header + cards
         ch_header = QHBoxLayout()
         ch_header.addWidget(self.section_label("CHANNEL LABELS"))
         ch_header.addStretch()
@@ -635,7 +709,21 @@ class MainWindow(QMainWindow):
         right_layout = QVBoxLayout(right)
         right_layout.setContentsMargins(20, 20, 20, 20)
         right_layout.setSpacing(10)
-        right_layout.addWidget(self.section_label("PARTICIPANT CUE"))
+
+        cue_header = QHBoxLayout()
+        cue_header.addWidget(self.section_label("PARTICIPANT CUE"))
+        cue_header.addStretch()
+        scale_lbl = QLabel("Scale:")
+        scale_lbl.setObjectName("muted")
+        self.scale_combo = QComboBox()
+        self.scale_combo.addItems(SCALE_OPTIONS_UV)
+        self.scale_combo.setObjectName("miniCombo")
+        self._configure_combo_popup(self.scale_combo)
+        self.scale_combo.currentTextChanged.connect(self.on_scale_changed)
+        cue_header.addWidget(scale_lbl)
+        cue_header.addWidget(self.scale_combo)
+        right_layout.addLayout(cue_header)
+
         self.task_display = QLabel("SELECT A TASK")
         self.task_display.setObjectName("taskDisplay")
         self.task_display.setAlignment(Qt.AlignCenter)
@@ -701,8 +789,8 @@ class MainWindow(QMainWindow):
         self.demo_checkbox.setObjectName("demoCheck")
         root.addWidget(self.demo_checkbox)
 
-        font_stack = '".AppleSystemUIFont", "Helvetica Neue", Arial, sans-serif'
-        mono_stack = '"Menlo", "Monaco", "Courier New", monospace'
+        font_stack = '"Arial", "Helvetica Neue", Arial, sans-serif'
+        mono_stack = '"Cascadia Mono", "Consolas", "Courier New", monospace'
 
         self.setStyleSheet(f"""
             QMainWindow, QWidget {{
@@ -734,13 +822,13 @@ class MainWindow(QMainWindow):
             }}
             QLabel#brand {{
                 color: #55d4df;
-                font-family: {mono_stack};
+                font-family: {font_stack};
                 font-size: 13px;
                 font-weight: 700;
                 letter-spacing: 2.5px;
             }}
             QLabel#pageTitle {{
-                font-family: {mono_stack};
+                font-family: {font_stack};
                 font-size: 32px;
                 font-weight: 700;
                 color: #f2f8f9;
@@ -774,7 +862,7 @@ class MainWindow(QMainWindow):
                 border-radius: 12px;
             }}
             QLabel#countNumber {{
-                font-family: {mono_stack};
+                font-family: {font_stack};
                 font-size: 64px;
                 font-weight: 700;
                 color: #f5fbfc;
@@ -819,6 +907,12 @@ class MainWindow(QMainWindow):
                 color: #f2f8f9;
                 min-height: 20px;
                 selection-background-color: #168f9e;
+            }}
+            QComboBox#miniCombo {{
+                padding: 4px 24px 4px 10px;
+                min-height: 18px;
+                border-radius: 8px;
+                font-size: 11px;
             }}
             QLineEdit:hover, QComboBox:hover, QSpinBox:hover,
             QLineEdit:focus, QComboBox:focus, QSpinBox:focus {{
@@ -993,6 +1087,9 @@ class MainWindow(QMainWindow):
                 min-width: 28px;
             }}
         """)
+
+    def on_scale_changed(self, mode: str):
+        self.waveform.set_scale_mode(mode)
 
     def rebuild_channel_inputs(self, count: int, hardware_mode: bool):
         count = max(1, count)
