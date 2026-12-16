@@ -1395,6 +1395,7 @@ class MainWindow(QMainWindow):
             "task": self.task_combo.currentText(),
             "montage": self.montage_input.text().strip() or "1",
             "board": board_label,
+            "sampling frequency": "250 Hz",
             "channel_labels": channel_labels,
             "simulated_data": bool(use_demo),
             "duration_seconds": self.duration_spin.value(),
