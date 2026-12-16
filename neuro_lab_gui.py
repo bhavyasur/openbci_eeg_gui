@@ -6,7 +6,7 @@ Protocol defaults:
 - One task per recording
 - 140-second session
 - Participant cue every 5 seconds (28 cues; first cue at session start)
-- Raw BrainFlow board data saved locally as CSV
+- Raw board data saved locally in OpenBCI GUI .txt format
 - Separate cue/event log and JSON metadata
 
 Install:
@@ -88,6 +88,56 @@ def safe_name(value: str) -> str:
     return value.strip("_") or "subject"
 
 
+def format_openbci_txt_header(num_channels: int, sample_rate: int, board_label: str) -> list[str]:
+    if "Daisy" in board_label:
+        board_tag = "OpenBCI_GUI$BoardCytonSerialDaisy"
+    elif "Ganglion" in board_label:
+        board_tag = "OpenBCI_GUI$BoardGanglionWifi"
+    elif "SIMULATED" in board_label:
+        board_tag = "OpenBCI_GUI$BoardSynthetic"
+    else:
+        board_tag = "OpenBCI_GUI$BoardCytonSerial"
+
+    exg_cols = [f"EXG Channel {i}" for i in range(num_channels)]
+    accel_cols = ["Accel Channel 0", "Accel Channel 1", "Accel Channel 2"]
+    tail_cols = [
+        "Other Channel 0", "Other Channel 1", "Other Channel 2",
+        "Other Channel 3", "Other Channel 4", "Other Channel 5", "Other Channel 6",
+        "Analog Channel 0", "Analog Channel 1", "Analog Channel 2",
+        "Timestamp", "Marker Channel", "Timestamp (Formatted)",
+    ]
+    column_line = ", ".join(["Sample Index", *exg_cols, *accel_cols, *tail_cols])
+    return [
+        "%OpenBCI Raw EXG Data",
+        f"%Number of channels = {num_channels}",
+        f"%Sample Rate = {sample_rate} Hz",
+        f"%Board = {board_tag}",
+        column_line,
+    ]
+
+
+def format_openbci_row(
+    sample_idx: float,
+    exg_vals: list[float],
+    accel_vals: list[float],
+    other_vals: list[float],
+    analog_vals: list[float],
+    ts_val: float,
+    marker_val: float = 0.0,
+) -> str:
+    padded_other = (other_vals + [0.0] * 7)[:7]
+    padded_analog = (analog_vals + [0.0] * 3)[:3]
+    padded_accel = (accel_vals + [0.0] * 3)[:3]
+
+    dt = datetime.fromtimestamp(ts_val)
+    ts_formatted = dt.strftime("%Y-%m-%d %H:%M:%S.") + f"{int((ts_val % 1) * 1000):03d}"
+    ts_sci = f"{ts_val:.15E}"
+
+    numeric_parts = [sample_idx, *exg_vals, *padded_accel, *padded_other, *padded_analog]
+    parts = [str(v) for v in numeric_parts] + [ts_sci, str(marker_val), ts_formatted]
+    return ", ".join(parts)
+
+
 @dataclass
 class Command:
     name: str
@@ -110,11 +160,17 @@ class BoardWorker(QObject):
         self.running = True
         self.board = None
         self.board_id = None
+        self.board_label = ""
         self.sampling_rate = 250
         self.eeg_channels: list[int] = []
+        self.accel_channels: list[int] = []
+        self.other_channels: list[int] = []
+        self.analog_channels: list[int] = []
+        self.pkg_ch: int = -1
+        self.ts_ch: int = -1
+        self.marker_ch: int = -1
         self.recording = False
-        self.csv_file = None
-        self.csv_writer = None
+        self.txt_file = None
         self.data_path: Optional[Path] = None
         self.last_flush = time.monotonic()
 
@@ -146,12 +202,47 @@ class BoardWorker(QObject):
                 self.error.emit(str(exc))
             self._drain_board_data()
 
+    def _populate_channel_indices(self):
+        try:
+            self.eeg_channels = list(BoardShim.get_eeg_channels(self.board_id))
+        except Exception:
+            self.eeg_channels = []
+        try:
+            self.accel_channels = list(BoardShim.get_accel_channels(self.board_id))
+        except Exception:
+            self.accel_channels = []
+        try:
+            self.other_channels = list(BoardShim.get_other_channels(self.board_id))
+        except Exception:
+            self.other_channels = []
+        try:
+            self.analog_channels = list(BoardShim.get_analog_channels(self.board_id))
+        except Exception:
+            self.analog_channels = []
+        try:
+            self.pkg_ch = int(BoardShim.get_package_num_channel(self.board_id))
+        except Exception:
+            self.pkg_ch = -1
+        try:
+            self.ts_ch = int(BoardShim.get_timestamp_channel(self.board_id))
+        except Exception:
+            self.ts_ch = -1
+        try:
+            self.marker_ch = int(BoardShim.get_marker_channel(self.board_id))
+        except Exception:
+            self.marker_ch = -1
+        try:
+            self.sampling_rate = int(BoardShim.get_sampling_rate(self.board_id))
+        except Exception:
+            self.sampling_rate = 250
+
     def _connect(self, board_label: str, port: str):
         if BoardShim is None:
             raise RuntimeError("BrainFlow is not installed. Run: pip install -r requirements.txt")
         if self.board is not None:
             raise RuntimeError("A board is already connected.")
         _, self.board_id = BOARD_OPTIONS[board_label]
+        self.board_label = board_label
         params = BrainFlowInputParams()
         params.serial_port = port.strip()
         BoardShim.enable_dev_board_logger()
@@ -159,14 +250,7 @@ class BoardWorker(QObject):
         try:
             self.board.prepare_session()
             self.board.start_stream(45000)
-            try:
-                self.eeg_channels = list(BoardShim.get_eeg_channels(self.board_id))
-            except Exception:
-                self.eeg_channels = []
-            try:
-                self.sampling_rate = int(BoardShim.get_sampling_rate(self.board_id))
-            except Exception:
-                self.sampling_rate = 250
+            self._populate_channel_indices()
         except Exception:
             try:
                 if self.board.is_prepared():
@@ -179,22 +263,57 @@ class BoardWorker(QObject):
         self.connected.emit(True, len(self.eeg_channels))
         self.status.emit(f"Connected to {board_label} on {port}", "success")
 
-    def _start_recording(self, data_path: str, header: list[str]):
+    def _start_recording(self, data_path: str):
         if self.board is None:
             raise RuntimeError("Connect to the OpenBCI board before recording.")
         if self.recording:
             raise RuntimeError("A recording is already in progress.")
         self.data_path = Path(data_path)
         self.data_path.parent.mkdir(parents=True, exist_ok=True)
-        self.csv_file = self.data_path.open("w", newline="", encoding="utf-8")
-        self.csv_writer = csv.writer(self.csv_file)
-        self.csv_writer.writerow(header)
+        self.txt_file = self.data_path.open("w", newline="\n", encoding="utf-8")
+
+        header_lines = format_openbci_txt_header(
+            num_channels=len(self.eeg_channels) or 8,
+            sample_rate=self.sampling_rate,
+            board_label=self.board_label,
+        )
+        for line in header_lines:
+            self.txt_file.write(line + "\n")
+
         self.recording = True
         self.last_flush = time.monotonic()
         # Discard any buffered pre-session samples so the file begins at session start.
         self.board.get_board_data()
         self.recording_started.emit(str(self.data_path))
-        self.status.emit("Recording raw board data", "success")
+        self.status.emit("Recording raw board data (.txt)", "success")
+
+    def _write_samples_to_txt(self, data):
+        if not self.txt_file:
+            return
+        n_rows, n_samples = data.shape
+        lines = []
+        for s_idx in range(n_samples):
+            sample_idx = float(data[self.pkg_ch, s_idx]) if 0 <= self.pkg_ch < n_rows else float(s_idx)
+            exg_vals = [float(data[ch, s_idx]) if ch < n_rows else 0.0 for ch in self.eeg_channels]
+            accel_vals = [float(data[ch, s_idx]) if ch < n_rows else 0.0 for ch in self.accel_channels]
+            other_vals = [float(data[ch, s_idx]) if ch < n_rows else 0.0 for ch in self.other_channels]
+            analog_vals = [float(data[ch, s_idx]) if ch < n_rows else 0.0 for ch in self.analog_channels]
+            ts_val = float(data[self.ts_ch, s_idx]) if 0 <= self.ts_ch < n_rows else time.time()
+            marker_val = float(data[self.marker_ch, s_idx]) if 0 <= self.marker_ch < n_rows else 0.0
+
+            lines.append(
+                format_openbci_row(
+                    sample_idx=sample_idx,
+                    exg_vals=exg_vals,
+                    accel_vals=accel_vals,
+                    other_vals=other_vals,
+                    analog_vals=analog_vals,
+                    ts_val=ts_val,
+                    marker_val=marker_val,
+                )
+            )
+        if lines:
+            self.txt_file.write("\n".join(lines) + "\n")
 
     def _filter_display_rows(self, raw_eeg):
         """OpenBCI GUI-style display filtering (bandpass + 60 Hz notch) on a copy only."""
@@ -218,7 +337,6 @@ class BoardWorker(QObject):
                     0.0,
                 )
             except Exception:
-                # Fallback to simple zero-centered copy if buffer is too short for filter order
                 ch_vec = ch_vec - np.mean(ch_vec)
             try:
                 DataFilter.remove_environmental_noise(
@@ -238,10 +356,10 @@ class BoardWorker(QObject):
         try:
             data = self.board.get_board_data()
             if data is not None and data.size:
-                if self.recording and self.csv_writer:
-                    self.csv_writer.writerows(data.T.tolist())
+                if self.recording and self.txt_file:
+                    self._write_samples_to_txt(data)
                     if time.monotonic() - self.last_flush >= 1.0:
-                        self.csv_file.flush()
+                        self.txt_file.flush()
                         self.last_flush = time.monotonic()
 
                 if self.eeg_channels:
@@ -258,12 +376,11 @@ class BoardWorker(QObject):
             self.recording = False
             path = str(self.data_path) if self.data_path else ""
             try:
-                if self.csv_file:
-                    self.csv_file.flush()
-                    self.csv_file.close()
+                if self.txt_file:
+                    self.txt_file.flush()
+                    self.txt_file.close()
             finally:
-                self.csv_file = None
-                self.csv_writer = None
+                self.txt_file = None
                 self.data_path = None
             self.recording_stopped.emit(path)
             self.status.emit("Recording saved", "success")
@@ -464,7 +581,6 @@ class DemoWaveform(QFrame):
                 lane_bottom = lane_top + lane_h
                 ymid = lane_top + lane_h / 2.0
 
-                # Lane baseline (0 uV after bandpass filtering)
                 painter.setPen(QPen(QColor("#233942"), 1))
                 painter.drawLine(int(trace_left), int(ymid), int(rect.right()), int(ymid))
 
@@ -481,15 +597,12 @@ class DemoWaveform(QFrame):
                     if fixed_uv is not None:
                         half_span = fixed_uv
                     elif self.hardware_mode:
-                        # Bandpass filter centers around 0 uV; use a steady peak floor of 100 uV
-                        # so quiet channels never blow up gain.
                         window_abs = sorted(abs(v) for v in values[-200:])
                         p95_idx = min(len(window_abs) - 1, int(0.95 * (len(window_abs) - 1)))
                         half_span = max(window_abs[p95_idx], 100.0)
                     else:
                         half_span = 1.0
 
-                    # Keep signal excursion strictly inside +/- 40% of lane height so lanes never touch
                     scale = (lane_h * 0.40) / max(half_span, 1e-6)
                     pad = 2.0
                     min_y = lane_top + pad
@@ -531,7 +644,6 @@ class MainWindow(QMainWindow):
         self.demo_elapsed = 0.0
         self.demo_sample_index = 0
         self.demo_file = None
-        self.demo_writer = None
         self.session_active = False
         self.session_start = 0.0
         self.last_cue_index = -1
@@ -789,8 +901,7 @@ class MainWindow(QMainWindow):
         self.demo_checkbox.setObjectName("demoCheck")
         root.addWidget(self.demo_checkbox)
 
-        font_stack = '"Arial", "Helvetica Neue", Arial, sans-serif'
-        mono_stack = '"Cascadia Mono", "Consolas", "Courier New", monospace'
+        font_stack = '"Segoe UI", "Helvetica Neue", Arial, sans-serif'
 
         self.setStyleSheet(f"""
             QMainWindow, QWidget {{
@@ -876,7 +987,7 @@ class MainWindow(QMainWindow):
                 background: transparent;
             }}
             QLabel#remaining {{
-                font-family: {mono_stack};
+                font-family: {font_stack};
                 font-size: 34px;
                 font-weight: 700;
                 letter-spacing: 1.5px;
@@ -1219,7 +1330,7 @@ class MainWindow(QMainWindow):
         folder = self.output_root / subject / datetime.now().strftime("%Y-%m-%d")
         folder.mkdir(parents=True, exist_ok=True)
         stem = f"{task}_montage_{montage}_{stamp}"
-        return folder / f"{stem}.csv", folder / f"{stem}_events.csv", folder / f"{stem}_metadata.json"
+        return folder / f"{stem}.txt", folder / f"{stem}_events.csv", folder / f"{stem}_metadata.json"
 
     def on_demo_toggled(self, enabled):
         if self.session_active:
@@ -1244,8 +1355,17 @@ class MainWindow(QMainWindow):
                 signal += 1.2 * math.exp(-((t % 5) - 0.18) ** 2 / 0.012)
             values.append(signal)
         self.waveform.push(values, hardware_mode=False)
-        if self.demo_writer:
-            self.demo_writer.writerow([f"{v:.6f}" for v in values] + [f"{t:.6f}", "SIMULATED"])
+        if self.demo_file:
+            row_str = format_openbci_row(
+                sample_idx=float(self.demo_sample_index % 256),
+                exg_vals=[round(v * 50.0, 6) for v in values],
+                accel_vals=[0.0, 0.0, 1.0],
+                other_vals=[],
+                analog_vals=[],
+                ts_val=time.time(),
+                marker_val=0.0,
+            )
+            self.demo_file.write(row_str + "\n")
         self.demo_sample_index += 10
 
     def start_session(self):
@@ -1262,19 +1382,6 @@ class MainWindow(QMainWindow):
         data_path, events_path, meta_path = self._paths_for_session()
         board_label = "SIMULATED (no hardware)" if use_demo else self.board_combo.currentText()
         channel_labels = self.get_channel_labels()
-
-        if use_demo:
-            header = [f"sim_{safe_name(lbl)}_{i + 1}" for i, lbl in enumerate(channel_labels)] + [
-                "sim_elapsed_seconds", "data_type"
-            ]
-        else:
-            board_id = BOARD_OPTIONS[board_label][1]
-            try:
-                desc = BoardShim.get_board_descr(board_id)
-                rows = int(desc["num_rows"])
-                header = [f"board_row_{i}" for i in range(rows)]
-            except Exception:
-                header = [f"board_row_{i}" for i in range(32)]
 
         self.current_data_path = data_path
         self.current_events_path = events_path
@@ -1296,8 +1403,12 @@ class MainWindow(QMainWindow):
             "recording_started_local": datetime.now().astimezone().isoformat(),
             "data_file": str(data_path),
             "events_file": str(events_path),
-            "data_format": "SIMULATED preview rows" if use_demo else "BrainFlow board rows, one sample per CSV row; row names are board_row_N",
-            "note": "SIMULATED DATA ONLY — not acquired from electrodes or an OpenBCI board." if use_demo else "Map board_row_N to EEG/EMG/timestamp/marker channels using the selected BrainFlow board descriptor during preprocessing."
+            "data_format": "SIMULATED OpenBCI Raw EXG Data (.txt)" if use_demo else "OpenBCI Raw EXG Data (.txt)",
+            "note": (
+                "SIMULATED DATA ONLY — not acquired from electrodes or an OpenBCI board."
+                if use_demo
+                else "Saved in OpenBCI GUI Raw EXG .txt format (Sample Index, EXG Channels, Accel, Other, Analog, Timestamp, Marker Channel, Timestamp Formatted)."
+            ),
         }
         self.meta_path.write_text(json.dumps(self.session_meta, indent=2), encoding="utf-8")
 
@@ -1319,14 +1430,14 @@ class MainWindow(QMainWindow):
         self._emit_cue(0.0)
         self.demo_active = use_demo
         if use_demo:
-            self.demo_file = data_path.open("w", newline="", encoding="utf-8")
-            self.demo_writer = csv.writer(self.demo_file)
-            self.demo_writer.writerow(header)
+            self.demo_file = data_path.open("w", newline="\n", encoding="utf-8")
+            for line in format_openbci_txt_header(len(channel_labels), 250, board_label):
+                self.demo_file.write(line + "\n")
             self.demo_sample_index = 0
             self.demo_timer.start()
             self.set_status(f"DEMO ONLY — simulated data saving to {data_path}", "warning")
         else:
-            self.worker.send("start_recording", data_path=str(data_path), header=header)
+            self.worker.send("start_recording", data_path=str(data_path))
 
     def _emit_cue(self, elapsed):
         self.cue_count += 1
@@ -1375,7 +1486,6 @@ class MainWindow(QMainWindow):
                 self.demo_file.flush()
                 self.demo_file.close()
             self.demo_file = None
-            self.demo_writer = None
             self.demo_active = False
         else:
             self.worker.send("stop_recording")
