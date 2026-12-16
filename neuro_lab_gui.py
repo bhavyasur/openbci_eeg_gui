@@ -1,0 +1,1335 @@
+"""
+Neuro Lab EEG/EMG Acquisition GUI
+Prototype for OpenBCI + BrainFlow.
+
+Protocol defaults:
+- One task per recording
+- 140-second session
+- Participant cue every 5 seconds (28 cues; first cue at session start)
+- Raw BrainFlow board data saved locally as CSV
+- Separate cue/event log and JSON metadata
+
+Install:
+    python -m pip install -r requirements.txt
+Run:
+    python neuro_lab_gui.py
+
+IMPORTANT:
+Validate board model, channel montage, sampling rate, electrode setup, and
+recording quality with your lab's approved protocol before collecting research data.
+This software is an acquisition aid, not a medical device.
+"""
+
+from __future__ import annotations
+
+import csv
+import json
+import math
+import random
+import queue
+import re
+import sys
+import threading
+import time
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Optional
+
+from PySide6.QtCore import Qt, QTimer, Signal, QObject, QRectF
+from PySide6.QtGui import QColor, QPainter, QPen
+from PySide6.QtWidgets import (
+    QApplication, QComboBox, QFrame, QListView, QGridLayout, QHBoxLayout, QLabel,
+    QLineEdit, QMainWindow, QMessageBox, QPushButton, QProgressBar,
+    QScrollArea, QSpinBox, QVBoxLayout, QWidget, QFileDialog, QCheckBox
+)
+
+try:
+    from brainflow.board_shim import BoardShim, BrainFlowInputParams, BoardIds
+    from brainflow.board_shim import BrainFlowError
+    from serial.tools import list_ports
+except ImportError:
+    BoardShim = None
+    BrainFlowInputParams = None
+    BoardIds = None
+    BrainFlowError = Exception
+    list_ports = None
+
+
+TASKS = {
+    "Shoulder Shrugs": "SHOULDER SHRUGS",
+    "Head Jerks": "HEAD JERKS",
+    "Eye Blinks": "EYE BLINKS",
+}
+
+BOARD_OPTIONS = {
+    "OpenBCI Cyton (8-channel)": ("CYTON_BOARD", 0),
+    "OpenBCI Cyton + Daisy (16-channel)": ("CYTON_DAISY_BOARD", 2),
+    "OpenBCI Ganglion (4-channel)": ("GANGLION_BOARD", 1),
+}
+
+APP_TITLE = "OPENBCI EEG / EMG ACQUISITION"
+
+
+def safe_name(value: str) -> str:
+    value = value.strip().lower()
+    value = re.sub(r"[^a-z0-9]+", "_", value)
+    return value.strip("_") or "subject"
+
+
+@dataclass
+class Command:
+    name: str
+    payload: dict
+
+
+class BoardWorker(QObject):
+    """Owns BrainFlow objects on a dedicated Python thread."""
+    status = Signal(str, str)          # message, severity
+    connected = Signal(bool, int)     # connected, num_eeg_channels
+    recording_started = Signal(str)
+    recording_stopped = Signal(str)
+    samples_received = Signal(list)   # list of per-channel sample lists
+    error = Signal(str)
+
+    def __init__(self):
+        super().__init__()
+        self.commands: queue.Queue[Command] = queue.Queue()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.running = True
+        self.board = None
+        self.board_id = None
+        self.eeg_channels: list[int] = []
+        self.recording = False
+        self.csv_file = None
+        self.csv_writer = None
+        self.data_path: Optional[Path] = None
+        self.last_flush = time.monotonic()
+
+    def start(self):
+        self.thread.start()
+
+    def send(self, name: str, **payload):
+        self.commands.put(Command(name, payload))
+
+    def _run(self):
+        while self.running:
+            try:
+                cmd = self.commands.get(timeout=0.04)
+                if cmd.name == "connect":
+                    self._connect(**cmd.payload)
+                elif cmd.name == "start_recording":
+                    self._start_recording(**cmd.payload)
+                elif cmd.name == "stop_recording":
+                    self._stop_recording()
+                elif cmd.name == "disconnect":
+                    self._disconnect()
+                elif cmd.name == "shutdown":
+                    self._stop_recording()
+                    self._disconnect()
+                    self.running = False
+            except queue.Empty:
+                pass
+            except Exception as exc:
+                self.error.emit(str(exc))
+            self._drain_board_data()
+
+    def _connect(self, board_label: str, port: str):
+        if BoardShim is None:
+            raise RuntimeError("BrainFlow is not installed. Run: pip install -r requirements.txt")
+        if self.board is not None:
+            raise RuntimeError("A board is already connected.")
+        _, self.board_id = BOARD_OPTIONS[board_label]
+        params = BrainFlowInputParams()
+        params.serial_port = port.strip()
+        BoardShim.enable_dev_board_logger()
+        self.board = BoardShim(self.board_id, params)
+        try:
+            self.board.prepare_session()
+            self.board.start_stream(45000)
+            try:
+                self.eeg_channels = list(BoardShim.get_eeg_channels(self.board_id))
+            except Exception:
+                self.eeg_channels = []
+        except Exception:
+            try:
+                if self.board.is_prepared():
+                    self.board.release_session()
+            finally:
+                self.board = None
+                self.board_id = None
+                self.eeg_channels = []
+            raise
+        self.connected.emit(True, len(self.eeg_channels))
+        self.status.emit(f"Connected to {board_label} on {port}", "success")
+
+    def _start_recording(self, data_path: str, header: list[str]):
+        if self.board is None:
+            raise RuntimeError("Connect to the OpenBCI board before recording.")
+        if self.recording:
+            raise RuntimeError("A recording is already in progress.")
+        self.data_path = Path(data_path)
+        self.data_path.parent.mkdir(parents=True, exist_ok=True)
+        self.csv_file = self.data_path.open("w", newline="", encoding="utf-8")
+        self.csv_writer = csv.writer(self.csv_file)
+        self.csv_writer.writerow(header)
+        self.recording = True
+        self.last_flush = time.monotonic()
+        # Discard any buffered pre-session samples so the file begins at session start.
+        self.board.get_board_data()
+        self.recording_started.emit(str(self.data_path))
+        self.status.emit("Recording raw board data", "success")
+
+    def _drain_board_data(self):
+        if self.board is None:
+            return
+        try:
+            data = self.board.get_board_data()
+            if data is not None and data.size:
+                if self.recording and self.csv_writer:
+                    self.csv_writer.writerows(data.T.tolist())
+                    if time.monotonic() - self.last_flush >= 1.0:
+                        self.csv_file.flush()
+                        self.last_flush = time.monotonic()
+
+                if self.eeg_channels:
+                    valid_chs = [ch for ch in self.eeg_channels if ch < data.shape[0]]
+                    if valid_chs:
+                        chunk = data[valid_chs, ::4].tolist()
+                        self.samples_received.emit(chunk)
+        except Exception as exc:
+            self.error.emit(f"Board data read failed: {exc}")
+
+    def _stop_recording(self):
+        if self.recording:
+            self._drain_board_data()
+            self.recording = False
+            path = str(self.data_path) if self.data_path else ""
+            try:
+                if self.csv_file:
+                    self.csv_file.flush()
+                    self.csv_file.close()
+            finally:
+                self.csv_file = None
+                self.csv_writer = None
+                self.data_path = None
+            self.recording_stopped.emit(path)
+            self.status.emit("Recording saved", "success")
+
+    def _disconnect(self):
+        if self.board is not None:
+            self._stop_recording()
+            try:
+                self.board.stop_stream()
+            finally:
+                self.board.release_session()
+                self.board = None
+                self.board_id = None
+                self.eeg_channels = []
+            self.connected.emit(False, 8)
+            self.status.emit("Board disconnected", "warning")
+
+    def shutdown(self):
+        self.send("shutdown")
+        self.thread.join(timeout=5)
+
+
+class CountdownRing(QFrame):
+    """Circular countdown dial with a ticking-down progress arc."""
+
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("countdownRing")
+        size = 240
+        self.setFixedSize(size, size)
+        self.fraction_remaining = 1.0
+        self.active = False
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 20, 20, 20)
+        layout.setSpacing(2)
+        layout.setAlignment(Qt.AlignCenter)
+
+        self.number = QLabel("5")
+        self.number.setAlignment(Qt.AlignCenter)
+        self.number.setObjectName("countNumber")
+
+        self.caption = QLabel("SECONDS")
+        self.caption.setAlignment(Qt.AlignCenter)
+        self.caption.setObjectName("ringCaption")
+
+        layout.addWidget(self.number)
+        layout.addWidget(self.caption)
+
+    def set_state(self, seconds_left: int, fraction_remaining: float, active: bool):
+        self.number.setText(str(max(0, seconds_left)))
+        self.fraction_remaining = max(0.0, min(1.0, fraction_remaining))
+        self.active = active
+        self.update()
+
+    def set_seconds(self, value: int, fraction_remaining: float = 1.0):
+        self.set_state(value, fraction_remaining, self.active)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        try:
+            stroke = 10.0
+            side = min(self.width(), self.height()) - stroke - 6.0
+            x = (self.width() - side) / 2.0
+            y = (self.height() - side) / 2.0
+            circle_rect = QRectF(x, y, side, side)
+
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor("#102229"))
+            painter.drawEllipse(circle_rect)
+
+            track_pen = QPen(QColor("#23414c"), stroke)
+            track_pen.setCapStyle(Qt.RoundCap)
+            painter.setPen(track_pen)
+            painter.setBrush(Qt.NoBrush)
+            painter.drawEllipse(circle_rect)
+
+            if self.fraction_remaining > 0.0:
+                arc_color = QColor("#38d6e3") if self.active else QColor("#2496a6")
+                arc_pen = QPen(arc_color, stroke)
+                arc_pen.setCapStyle(Qt.RoundCap)
+                painter.setPen(arc_pen)
+                start_angle = 90 * 16
+                span_angle = int(round(self.fraction_remaining * 360 * 16))
+                painter.drawArc(circle_rect, start_angle, span_angle)
+        finally:
+            painter.end()
+
+
+class DemoWaveform(QFrame):
+    """Multi-channel trace viewer supporting custom labels and hardware/demo modes."""
+
+    PALETTE = [
+        "#55d4df", "#78dca7", "#e8bd70", "#b69be8",
+        "#f08a7e", "#76b9f0", "#d99ae0", "#9ad67a",
+    ]
+
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("waveform")
+        self.num_channels = 8
+        self.labels = [f"CH {i + 1}" for i in range(self.num_channels)]
+        self.samples = [[] for _ in range(self.num_channels)]
+        self.hardware_mode = False
+        self._update_height()
+
+    def _update_height(self):
+        per_ch = 44 if self.num_channels <= 8 else 34
+        self.setMinimumHeight(max(220, 36 + self.num_channels * per_ch))
+
+    def set_channels(self, labels: list[str], hardware_mode: bool = False):
+        self.labels = labels if labels else ["CH 1"]
+        self.num_channels = len(self.labels)
+        self.samples = [[] for _ in range(self.num_channels)]
+        self.hardware_mode = hardware_mode
+        self._update_height()
+        self.update()
+
+    def set_labels(self, labels: list[str]):
+        if len(labels) != self.num_channels:
+            self.set_channels(labels, self.hardware_mode)
+            return
+        self.labels = labels
+        self.update()
+
+    def push(self, values: list[float], hardware_mode: bool = False):
+        self.hardware_mode = hardware_mode
+        if len(values) != self.num_channels:
+            self.set_channels([f"CH {i + 1}" for i in range(len(values))], hardware_mode)
+        for i, value in enumerate(values):
+            self.samples[i].append(value)
+            self.samples[i] = self.samples[i][-500:]
+        self.update()
+
+    def push_chunk(self, chunk: list[list[float]]):
+        if not chunk or not chunk[0]:
+            return
+        n_chs = len(chunk)
+        if n_chs != self.num_channels:
+            self.set_channels([f"CH {i + 1}" for i in range(n_chs)], hardware_mode=True)
+        else:
+            self.hardware_mode = True
+        n_samples = len(chunk[0])
+        for s_idx in range(n_samples):
+            for ch in range(n_chs):
+                self.samples[ch].append(chunk[ch][s_idx])
+                self.samples[ch] = self.samples[ch][-500:]
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        try:
+            rect = QRectF(self.rect()).adjusted(14, 12, -14, -12)
+            painter.setPen(QPen(QColor("#9cb0b8"), 1))
+            painter.drawText(
+                QRectF(rect.left(), rect.top() - 2, rect.width(), 18),
+                Qt.AlignLeft | Qt.AlignVCenter,
+                "LIVE SIGNAL PREVIEW",
+            )
+
+            if not any(self.samples):
+                painter.setPen(QPen(QColor("#8aa0a9"), 1))
+                painter.drawText(
+                    rect,
+                    Qt.AlignCenter,
+                    "Connect board or start Demo Mode to preview signals",
+                )
+                return
+
+            top_offset = 24.0
+            lane_h = max(18.0, (rect.height() - top_offset) / max(1, self.num_channels))
+
+            max_label_len = max((len(lbl) for lbl in self.labels), default=4)
+            label_col_w = min(130.0, max(58.0, max_label_len * 8.0 + 14.0))
+            trace_left = rect.left() + label_col_w
+            trace_w = max(40.0, rect.right() - trace_left)
+
+            for channel in range(self.num_channels):
+                color = QColor(self.PALETTE[channel % len(self.PALETTE)])
+                ymid = rect.top() + top_offset + channel * lane_h + lane_h / 2.0
+
+                painter.setPen(QPen(QColor("#233942"), 1))
+                painter.drawLine(int(trace_left), int(ymid), int(rect.right()), int(ymid))
+
+                lbl = self.labels[channel] if channel < len(self.labels) else f"CH {channel + 1}"
+                painter.setPen(QPen(color, 1))
+                painter.drawText(
+                    QRectF(rect.left(), ymid - lane_h / 2.0, label_col_w - 8.0, lane_h),
+                    Qt.AlignLeft | Qt.AlignVCenter,
+                    lbl,
+                )
+
+                values = self.samples[channel]
+                if len(values) > 1:
+                    if self.hardware_mode:
+                        window = values[-150:]
+                        dc_offset = sum(window) / len(window)
+                        centered = [v - dc_offset for v in values]
+                        peak = max((abs(v - dc_offset) for v in window), default=1.0)
+                        scale = (lane_h * 0.38) / max(peak, 5.0)
+                    else:
+                        centered = values
+                        scale = lane_h * 0.36
+
+                    pen = QPen(color, 1.5)
+                    pen.setCapStyle(Qt.RoundCap)
+                    pen.setJoinStyle(Qt.RoundJoin)
+                    painter.setPen(pen)
+
+                    n = len(centered)
+                    step_x = trace_w / max(1, n - 1)
+                    for idx in range(n - 1):
+                        x1 = trace_left + idx * step_x
+                        y1 = ymid - centered[idx] * scale
+                        x2 = trace_left + (idx + 1) * step_x
+                        y2 = ymid - centered[idx + 1] * scale
+                        y1 = max(rect.top() + top_offset, min(rect.bottom(), y1))
+                        y2 = max(rect.top() + top_offset, min(rect.bottom(), y2))
+                        painter.drawLine(int(x1), int(y1), int(x2), int(y2))
+        finally:
+            painter.end()
+
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle(APP_TITLE)
+        self.resize(1120, 860)
+        self.worker = BoardWorker()
+        self.worker.status.connect(self.set_status)
+        self.worker.connected.connect(self.on_connected)
+        self.worker.recording_started.connect(self.on_recording_started)
+        self.worker.recording_stopped.connect(self.on_recording_stopped)
+        self.worker.samples_received.connect(self.on_board_samples)
+        self.worker.error.connect(self.show_error)
+        self.worker.start()
+
+        self.connected = False
+        self.demo_active = False
+        self.demo_elapsed = 0.0
+        self.demo_sample_index = 0
+        self.demo_file = None
+        self.demo_writer = None
+        self.session_active = False
+        self.session_start = 0.0
+        self.last_cue_index = -1
+        self.cue_count = 0
+        self.duration = 140
+        self.interval = 5
+        self.task_name = "Shoulder Shrugs"
+        self.current_data_path = None
+        self.current_events_path = None
+        self.meta_path = None
+        self.events_file = None
+        self.events_writer = None
+        self.session_meta = {}
+        self.channel_inputs: list[QLineEdit] = []
+        self.output_root = Path.home() / "Documents" / "NeuroLabRecordings"
+
+        self.tick = QTimer(self)
+        self.tick.setInterval(40)
+        self.tick.timeout.connect(self.update_session)
+        self.demo_timer = QTimer(self)
+        self.demo_timer.setInterval(40)
+        self.demo_timer.timeout.connect(self.update_demo_data)
+
+        self._build_ui()
+        self.demo_checkbox.toggled.connect(self.on_demo_toggled)
+        self.rebuild_channel_inputs(8, hardware_mode=False)
+        self.refresh_ports()
+        self.start_button.setEnabled(True)
+
+    @staticmethod
+    def _configure_combo_popup(combo: QComboBox):
+        popup = QListView(combo)
+        popup.setObjectName("comboPopup")
+        popup.setUniformItemSizes(True)
+        combo.setView(popup)
+
+    def _build_ui(self):
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.setCentralWidget(scroll)
+
+        central = QWidget()
+        central.setMinimumWidth(720)
+        scroll.setWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(28, 22, 28, 22)
+        root.setSpacing(16)
+
+        header = QHBoxLayout()
+        brand = QLabel("VITALE LAB")
+        brand.setObjectName("brand")
+        header.addWidget(brand)
+        header.addStretch()
+        self.connection_badge = QLabel("●  DISCONNECTED")
+        self.connection_badge.setObjectName("disconnected")
+        header.addWidget(self.connection_badge)
+        root.addLayout(header)
+
+        title = QLabel("EEG / EMG Acquisition")
+        title.setObjectName("pageTitle")
+        root.addWidget(title)
+
+        conn = QFrame()
+        conn.setObjectName("panel")
+        cg = QGridLayout(conn)
+        cg.setContentsMargins(18, 14, 18, 14)
+        cg.setVerticalSpacing(10)
+        cg.addWidget(self.section_label("BOARD CONNECTION"), 0, 0, 1, 4)
+
+        self.board_combo = QComboBox()
+        self.board_combo.addItems(BOARD_OPTIONS.keys())
+        self._configure_combo_popup(self.board_combo)
+
+        self.port_combo = QComboBox()
+        self.port_combo.setEditable(True)
+        self._configure_combo_popup(self.port_combo)
+
+        self.refresh_button = QPushButton("Refresh")
+        self.refresh_button.clicked.connect(self.refresh_ports)
+        self.connect_button = QPushButton("Connect board")
+        self.connect_button.setObjectName("primary")
+        self.connect_button.clicked.connect(self.connect_board)
+
+        cg.addWidget(QLabel("Board"), 1, 0)
+        cg.addWidget(self.board_combo, 1, 1)
+        cg.addWidget(QLabel("Serial / dongle port"), 1, 2)
+        port_wrap = QHBoxLayout()
+        port_wrap.addWidget(self.port_combo, 1)
+        port_wrap.addWidget(self.refresh_button)
+        cg.addLayout(port_wrap, 1, 3)
+        cg.addWidget(self.connect_button, 2, 3)
+        root.addWidget(conn)
+
+        content = QHBoxLayout()
+        content.setSpacing(18)
+
+        left = QFrame()
+        left.setObjectName("panel")
+        left_layout = QVBoxLayout(left)
+        left_layout.setContentsMargins(20, 20, 20, 20)
+        left_layout.setSpacing(11)
+        left_layout.addWidget(self.section_label("PARTICIPANT & SESSION"))
+
+        self.subject_input = QLineEdit()
+        self.subject_input.setPlaceholderText("Participant ID (e.g. P001)")
+        self.montage_input = QLineEdit("1")
+        self.montage_input.setPlaceholderText("Montage / run number")
+
+        self.task_combo = QComboBox()
+        self.task_combo.addItems(TASKS.keys())
+        self._configure_combo_popup(self.task_combo)
+
+        self.duration_spin = QSpinBox()
+        self.duration_spin.setRange(10, 3600)
+        self.duration_spin.setValue(140)
+
+        self.interval_spin = QSpinBox()
+        self.interval_spin.setRange(1, 60)
+        self.interval_spin.setValue(5)
+        self.interval_spin.valueChanged.connect(self.on_interval_changed)
+
+        left_layout.addWidget(QLabel("Participant ID"))
+        left_layout.addWidget(self.subject_input)
+        left_layout.addWidget(QLabel("Montage / run"))
+        left_layout.addWidget(self.montage_input)
+        left_layout.addWidget(QLabel("Experimental task"))
+        left_layout.addWidget(self.task_combo)
+
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        col1 = QVBoxLayout()
+        col1.setSpacing(4)
+        col1.addWidget(QLabel("Duration (s)"))
+        col1.addWidget(self.duration_spin)
+        col2 = QVBoxLayout()
+        col2.setSpacing(4)
+        col2.addWidget(QLabel("Cue interval (s)"))
+        col2.addWidget(self.interval_spin)
+        row.addLayout(col1)
+        row.addLayout(col2)
+        left_layout.addLayout(row)
+
+        # Dynamic channel labels header + cards
+        ch_header = QHBoxLayout()
+        ch_header.addWidget(self.section_label("CHANNEL LABELS"))
+        ch_header.addStretch()
+        reset_ch_btn = QPushButton("Reset")
+        reset_ch_btn.setObjectName("miniBtn")
+        reset_ch_btn.clicked.connect(self.reset_channel_labels)
+        ch_header.addWidget(reset_ch_btn)
+        left_layout.addLayout(ch_header)
+
+        self.channel_grid_widget = QWidget()
+        self.channel_grid_widget.setObjectName("channelGrid")
+        self.channel_grid_layout = QGridLayout(self.channel_grid_widget)
+        self.channel_grid_layout.setContentsMargins(0, 0, 0, 0)
+        self.channel_grid_layout.setHorizontalSpacing(8)
+        self.channel_grid_layout.setVerticalSpacing(7)
+        left_layout.addWidget(self.channel_grid_widget)
+
+        left_layout.addStretch()
+        self.output_label = QLabel(f"Save folder: {self.output_root}")
+        self.output_label.setWordWrap(True)
+        self.output_label.setObjectName("muted")
+        choose_dir = QPushButton("Choose recording folder")
+        choose_dir.clicked.connect(self.choose_folder)
+        left_layout.addWidget(self.output_label)
+        left_layout.addWidget(choose_dir)
+        content.addWidget(left, 35)
+
+        right = QFrame()
+        right.setObjectName("panel")
+        right_layout = QVBoxLayout(right)
+        right_layout.setContentsMargins(20, 20, 20, 20)
+        right_layout.setSpacing(10)
+        right_layout.addWidget(self.section_label("PARTICIPANT CUE"))
+        self.task_display = QLabel("SELECT A TASK")
+        self.task_display.setObjectName("taskDisplay")
+        self.task_display.setAlignment(Qt.AlignCenter)
+        right_layout.addWidget(self.task_display)
+
+        ring_row = QHBoxLayout()
+        ring_row.addStretch()
+        self.ring = CountdownRing()
+        ring_row.addWidget(self.ring)
+        ring_row.addStretch()
+        right_layout.addLayout(ring_row)
+
+        self.remaining_label = QLabel("02:20")
+        self.remaining_label.setObjectName("remaining")
+        self.remaining_label.setAlignment(Qt.AlignCenter)
+        right_layout.addWidget(self.remaining_label)
+
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 1000)
+        self.progress.setValue(0)
+        self.progress.setTextVisible(False)
+        right_layout.addWidget(self.progress)
+
+        self.progress_label = QLabel("Ready · 0 cues")
+        self.progress_label.setObjectName("muted")
+        self.progress_label.setAlignment(Qt.AlignCenter)
+        right_layout.addWidget(self.progress_label)
+
+        self.waveform = DemoWaveform()
+        right_layout.addWidget(self.waveform, 1)
+        content.addWidget(right, 65)
+        root.addLayout(content, 1)
+
+        controls = QHBoxLayout()
+        self.start_button = QPushButton("▶   Start demo / recording")
+        self.start_button.setObjectName("primary")
+        self.start_button.setMinimumHeight(54)
+        self.start_button.clicked.connect(self.start_session)
+        self.stop_button = QPushButton("■   Stop session")
+        self.stop_button.setObjectName("danger")
+        self.stop_button.setMinimumHeight(50)
+        self.stop_button.setEnabled(False)
+        self.stop_button.clicked.connect(self.stop_session)
+        self.disconnect_button = QPushButton("Disconnect")
+        self.disconnect_button.setEnabled(False)
+        self.disconnect_button.clicked.connect(lambda: self.worker.send("disconnect"))
+        controls.addWidget(self.start_button, 2)
+        controls.addWidget(self.stop_button, 1)
+        controls.addWidget(self.disconnect_button)
+        root.addLayout(controls)
+
+        self.status_label = QLabel("Demo mode is selected. Start a simulated session without hardware.")
+        self.status_label.setObjectName("status")
+        root.addWidget(self.status_label)
+
+        note = QLabel("Research prototype · Verify signal quality and protocol settings before each participant.")
+        note.setObjectName("muted")
+        note.setAlignment(Qt.AlignCenter)
+        root.addWidget(note)
+
+        self.demo_checkbox = QCheckBox("Demo mode — simulated signals, no board required")
+        self.demo_checkbox.setChecked(True)
+        self.demo_checkbox.setObjectName("demoCheck")
+        root.addWidget(self.demo_checkbox)
+
+        font_stack = '"SF Pro Text", "Helvetica Neue", "Segoe UI", Arial, sans-serif'
+        mono_stack = '"SF Mono", "Menlo", "Consolas", monospace'
+
+        self.setStyleSheet(f"""
+            QMainWindow, QWidget {{
+                background-color: #0d171d;
+                color: #eaf3f5;
+                font-family: {font_stack};
+                font-size: 13px;
+            }}
+            QLabel, QWidget#channelGrid {{
+                background: transparent;
+            }}
+            QScrollArea, QScrollArea > QWidget > QWidget {{
+                background-color: #0d171d;
+                border: 0;
+            }}
+            QFrame#panel {{
+                background-color: #14252d;
+                border: 1px solid #29434d;
+                border-radius: 20px;
+            }}
+            QFrame#waveform {{
+                background-color: #0d171d;
+                border: 1px solid #2b414b;
+                border-radius: 12px;
+            }}
+            QFrame#countdownRing {{
+                background: transparent;
+                border: none;
+            }}
+            QLabel#brand {{
+                color: #55d4df;
+                font-family: {mono_stack};
+                font-size: 13px;
+                font-weight: 700;
+                letter-spacing: 2.5px;
+            }}
+            QLabel#pageTitle {{
+                font-family: {mono_stack};
+                font-size: 32px;
+                font-weight: 700;
+                color: #f2f8f9;
+            }}
+            QLabel#muted {{
+                color: #9cb0b8;
+                font-size: 12px;
+            }}
+            QLabel#section {{
+                color: #66cbd4;
+                font-size: 11px;
+                font-weight: 700;
+                letter-spacing: 1.4px;
+            }}
+            QLabel#connected {{
+                color: #70dfa9;
+                font-weight: 700;
+            }}
+            QLabel#disconnected {{
+                color: #f2aa75;
+                font-weight: 700;
+            }}
+            QLabel#taskDisplay {{
+                color: #62d4df;
+                font-size: 20px;
+                font-weight: 700;
+                letter-spacing: 1.2px;
+                padding: 8px;
+                background-color: #0e1c23;
+                border: 1px solid #253e48;
+                border-radius: 12px;
+            }}
+            QLabel#countNumber {{
+                font-family: {mono_stack};
+                font-size: 64px;
+                font-weight: 700;
+                color: #f5fbfc;
+                background: transparent;
+            }}
+            QLabel#ringCaption {{
+                color: #9cb0b8;
+                font-size: 11px;
+                font-weight: 600;
+                letter-spacing: 1.5px;
+                background: transparent;
+            }}
+            QLabel#remaining {{
+                font-family: {mono_stack};
+                font-size: 34px;
+                font-weight: 700;
+                letter-spacing: 1.5px;
+                color: #f2f8f9;
+            }}
+            QLabel#status {{
+                color: #c4d4d9;
+                padding: 11px 15px;
+                background-color: #14252d;
+                border: 1px solid #29434d;
+                border-radius: 13px;
+            }}
+            QCheckBox#demoCheck {{
+                color: #6e838c;
+                font-size: 11px;
+                font-weight: 500;
+                padding: 2px 4px;
+                background: transparent;
+            }}
+            QCheckBox#demoCheck:checked {{
+                color: #9cb0b8;
+            }}
+            QLineEdit, QComboBox, QSpinBox {{
+                background-color: #0e1b22;
+                border: 1px solid #34515c;
+                border-radius: 11px;
+                padding: 9px 12px;
+                color: #f2f8f9;
+                min-height: 20px;
+                selection-background-color: #168f9e;
+            }}
+            QLineEdit:hover, QComboBox:hover, QSpinBox:hover,
+            QLineEdit:focus, QComboBox:focus, QSpinBox:focus {{
+                border-color: #20afc2;
+            }}
+            QComboBox {{
+                padding-right: 28px;
+            }}
+            QComboBox::drop-down {{
+                subcontrol-origin: padding;
+                subcontrol-position: top right;
+                width: 24px;
+                border: none;
+                background: transparent;
+            }}
+            QComboBox::down-arrow {{
+                width: 0;
+                height: 0;
+                border-left: 5px solid transparent;
+                border-right: 5px solid transparent;
+                border-top: 6px solid #9cb0b8;
+                margin-right: 8px;
+            }}
+            QComboBox QAbstractItemView, QListView#comboPopup {{
+                background-color: #102028;
+                color: #eaf3f5;
+                border: 1px solid #34515c;
+                border-radius: 10px;
+                padding: 4px;
+                outline: none;
+                selection-background-color: #16a4b5;
+                selection-color: #07191d;
+            }}
+            QComboBox QAbstractItemView::item {{
+                min-height: 30px;
+                padding: 6px 10px;
+                border-radius: 7px;
+            }}
+            QComboBox QAbstractItemView::item:hover {{
+                background-color: #1d3540;
+                color: #f5fbfc;
+            }}
+            QComboBox QAbstractItemView::item:selected {{
+                background-color: #16a4b5;
+                color: #07191d;
+                font-weight: 600;
+            }}
+            QSpinBox {{
+                padding-right: 26px;
+            }}
+            QSpinBox::up-button, QSpinBox::down-button {{
+                subcontrol-origin: border;
+                width: 20px;
+                background-color: #162933;
+                border-left: 1px solid #2b444f;
+            }}
+            QSpinBox::up-button {{
+                subcontrol-position: top right;
+                border-top-right-radius: 10px;
+                border-bottom: 1px solid #253b45;
+            }}
+            QSpinBox::down-button {{
+                subcontrol-position: bottom right;
+                border-bottom-right-radius: 10px;
+            }}
+            QSpinBox::up-button:hover, QSpinBox::down-button:hover {{
+                background-color: #223f4d;
+            }}
+            QSpinBox::up-arrow {{
+                width: 0;
+                height: 0;
+                border-left: 4px solid transparent;
+                border-right: 4px solid transparent;
+                border-bottom: 5px solid #9cb0b8;
+            }}
+            QSpinBox::down-arrow {{
+                width: 0;
+                height: 0;
+                border-left: 4px solid transparent;
+                border-right: 4px solid transparent;
+                border-top: 5px solid #9cb0b8;
+            }}
+            QFrame#chCard {{
+                background-color: #0e1b22;
+                border: 1px solid #263e48;
+                border-radius: 10px;
+            }}
+            QFrame#chCard:focus-within {{
+                border-color: #20afc2;
+            }}
+            QLabel#chTag {{
+                color: #8aa2ac;
+                font-size: 11px;
+                font-weight: 700;
+                background: transparent;
+            }}
+            QLineEdit#chInput {{
+                background: transparent;
+                border: none;
+                padding: 3px 4px;
+                min-height: 16px;
+                font-size: 12px;
+                color: #f2f8f9;
+            }}
+            QPushButton {{
+                background-color: #223943;
+                color: #eaf5f6;
+                border: 1px solid #3c5964;
+                border-radius: 12px;
+                padding: 11px 16px;
+                font-weight: 600;
+            }}
+            QPushButton:hover {{
+                background-color: #2b4a55;
+            }}
+            QPushButton:disabled {{
+                color: #71838a;
+                background-color: #1b2b32;
+                border-color: #263b44;
+            }}
+            QPushButton#miniBtn {{
+                padding: 4px 10px;
+                border-radius: 8px;
+                font-size: 11px;
+            }}
+            QPushButton#primary {{
+                background-color: #16a4b5;
+                color: #07191d;
+                border: none;
+                font-weight: 700;
+                border-radius: 14px;
+            }}
+            QPushButton#primary:hover {{
+                background-color: #39c3d0;
+            }}
+            QPushButton#danger {{
+                background-color: #67323b;
+                border: 1px solid #a94e59;
+                border-radius: 12px;
+            }}
+            QProgressBar {{
+                background-color: #0e1a20;
+                border: none;
+                border-radius: 6px;
+                height: 10px;
+            }}
+            QProgressBar::chunk {{
+                background-color: #20afc2;
+                border-radius: 6px;
+            }}
+            QScrollBar:vertical {{
+                background: #0d171d;
+                width: 12px;
+                margin: 4px;
+            }}
+            QScrollBar::handle:vertical {{
+                background: #34515c;
+                border-radius: 6px;
+                min-height: 28px;
+            }}
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
+                height: 0;
+            }}
+            QScrollBar:horizontal {{
+                background: #0d171d;
+                height: 12px;
+                margin: 4px;
+            }}
+            QScrollBar::handle:horizontal {{
+                background: #34515c;
+                border-radius: 6px;
+                min-width: 28px;
+            }}
+        """)
+
+    def rebuild_channel_inputs(self, count: int, hardware_mode: bool):
+        count = max(1, count)
+        previous = [inp.text().strip() for inp in self.channel_inputs]
+
+        while self.channel_grid_layout.count():
+            item = self.channel_grid_layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        self.channel_inputs.clear()
+
+        cols = 2
+        for idx in range(count):
+            default_name = previous[idx] if idx < len(previous) and previous[idx] else f"CH {idx + 1}"
+            row_idx = idx // cols
+            col_idx = idx % cols
+            color_hex = DemoWaveform.PALETTE[idx % len(DemoWaveform.PALETTE)]
+
+            card = QFrame()
+            card.setObjectName("chCard")
+            card_lay = QHBoxLayout(card)
+            card_lay.setContentsMargins(8, 4, 6, 4)
+            card_lay.setSpacing(6)
+
+            dot = QLabel("●")
+            dot.setStyleSheet(f"color: {color_hex}; font-size: 10px; background: transparent;")
+
+            tag = QLabel(f"C{idx + 1}")
+            tag.setObjectName("chTag")
+
+            edit = QLineEdit(default_name)
+            edit.setObjectName("chInput")
+            edit.setPlaceholderText(f"CH {idx + 1}")
+            edit.textChanged.connect(self._sync_channel_labels_to_waveform)
+
+            card_lay.addWidget(dot)
+            card_lay.addWidget(tag)
+            card_lay.addWidget(edit, 1)
+
+            self.channel_grid_layout.addWidget(card, row_idx, col_idx)
+            self.channel_inputs.append(edit)
+
+        self.waveform.set_channels(self.get_channel_labels(), hardware_mode=hardware_mode)
+
+    def reset_channel_labels(self):
+        for idx, inp in enumerate(self.channel_inputs):
+            inp.setText(f"CH {idx + 1}")
+        self._sync_channel_labels_to_waveform()
+
+    def get_channel_labels(self) -> list[str]:
+        labels = []
+        for idx, inp in enumerate(self.channel_inputs):
+            txt = inp.text().strip()
+            labels.append(txt if txt else f"CH {idx + 1}")
+        return labels
+
+    def _sync_channel_labels_to_waveform(self):
+        self.waveform.set_labels(self.get_channel_labels())
+
+    def on_interval_changed(self, value: int):
+        if not self.session_active:
+            self.ring.set_state(value, 1.0, active=False)
+
+    def section_label(self, text):
+        label = QLabel(text)
+        label.setObjectName("section")
+        return label
+
+    def refresh_ports(self):
+        current = self.port_combo.currentText()
+        self.port_combo.clear()
+        ports = []
+        if list_ports:
+            ports = [p.device for p in list_ports.comports()]
+        self.port_combo.addItems(ports)
+        if current:
+            self.port_combo.setCurrentText(current)
+
+    def choose_folder(self):
+        folder = QFileDialog.getExistingDirectory(self, "Choose recording folder", str(self.output_root))
+        if folder:
+            self.output_root = Path(folder)
+            self.output_label.setText(f"Save folder: {self.output_root}")
+
+    def connect_board(self):
+        if self.connected:
+            return
+        board = self.board_combo.currentText()
+        port = self.port_combo.currentText().strip()
+        if not port:
+            QMessageBox.warning(self, "Serial port required",
+                                "Choose the OpenBCI dongle's serial port. Connect the dongle before refreshing ports.")
+            return
+        self.connect_button.setEnabled(False)
+        self.set_status("Connecting to board…", "info")
+        self.worker.send("connect", board_label=board, port=port)
+
+    def on_connected(self, value: bool, num_channels: int = 8):
+        self.connected = value
+        if value:
+            self.demo_checkbox.setChecked(False)
+            ch_count = num_channels if num_channels > 0 else 8
+            self.rebuild_channel_inputs(ch_count, hardware_mode=True)
+        else:
+            self.rebuild_channel_inputs(8, hardware_mode=self.demo_checkbox.isChecked())
+
+        self.connection_badge.setText("●  CONNECTED" if value else "●  DISCONNECTED")
+        self.connection_badge.setObjectName("connected" if value else "disconnected")
+        self.connection_badge.style().unpolish(self.connection_badge)
+        self.connection_badge.style().polish(self.connection_badge)
+        self.connect_button.setEnabled(not value)
+        self.disconnect_button.setEnabled(value)
+        self.board_combo.setEnabled(not value)
+        self.port_combo.setEnabled(not value)
+        self.refresh_button.setEnabled(not value)
+        self.start_button.setEnabled((value or self.demo_checkbox.isChecked()) and not self.session_active)
+
+    def on_board_samples(self, chunk: list[list[float]]):
+        if not self.demo_active:
+            self.waveform.push_chunk(chunk)
+
+    def _paths_for_session(self):
+        subject = safe_name(self.subject_input.text())
+        task = safe_name(self.task_combo.currentText())
+        montage = safe_name(self.montage_input.text() or "1")
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        folder = self.output_root / subject / datetime.now().strftime("%Y-%m-%d")
+        folder.mkdir(parents=True, exist_ok=True)
+        stem = f"{task}_montage_{montage}_{stamp}"
+        return folder / f"{stem}.csv", folder / f"{stem}_events.csv", folder / f"{stem}_metadata.json"
+
+    def on_demo_toggled(self, enabled):
+        if self.session_active:
+            self.demo_checkbox.setChecked(self.demo_active)
+            return
+        if enabled and not self.connected:
+            self.rebuild_channel_inputs(8, hardware_mode=False)
+        self.start_button.setEnabled(bool(enabled or self.connected))
+        self.set_status("Demo mode selected — no board connection needed." if enabled
+                        else "Hardware mode selected — connect the Cyton board.", "info")
+
+    def update_demo_data(self):
+        if not self.demo_active or not self.session_active:
+            return
+        t = self.demo_sample_index / 250.0
+        n_chs = len(self.channel_inputs) or 8
+        values = []
+        for ch in range(n_chs):
+            noise = random.uniform(-0.16, 0.16)
+            signal = 0.52 * math.sin(2 * math.pi * (8 + ch * 2) * t + ch) + noise
+            if self.task_name == "Eye Blinks" and int(t) % 5 == 0 and (t % 5) < 0.45:
+                signal += 1.2 * math.exp(-((t % 5) - 0.18) ** 2 / 0.012)
+            values.append(signal)
+        self.waveform.push(values, hardware_mode=False)
+        if self.demo_writer:
+            self.demo_writer.writerow([f"{v:.6f}" for v in values] + [f"{t:.6f}", "SIMULATED"])
+        self.demo_sample_index += 10
+
+    def start_session(self):
+        use_demo = self.demo_checkbox.isChecked()
+        if not use_demo and not self.connected:
+            QMessageBox.warning(self, "Board not connected", "Connect the OpenBCI Cyton or select Demo mode.")
+            return
+        if self.session_active:
+            return
+        if not self.subject_input.text().strip():
+            QMessageBox.warning(self, "Participant ID required", "Enter a non-identifying participant code.")
+            return
+
+        data_path, events_path, meta_path = self._paths_for_session()
+        board_label = "SIMULATED (no hardware)" if use_demo else self.board_combo.currentText()
+        channel_labels = self.get_channel_labels()
+
+        if use_demo:
+            header = [f"sim_{safe_name(lbl)}_{i + 1}" for i, lbl in enumerate(channel_labels)] + [
+                "sim_elapsed_seconds", "data_type"
+            ]
+        else:
+            board_id = BOARD_OPTIONS[board_label][1]
+            try:
+                desc = BoardShim.get_board_descr(board_id)
+                rows = int(desc["num_rows"])
+                header = [f"board_row_{i}" for i in range(rows)]
+            except Exception:
+                header = [f"board_row_{i}" for i in range(32)]
+
+        self.current_data_path = data_path
+        self.current_events_path = events_path
+        self.meta_path = meta_path
+        self.events_file = events_path.open("w", newline="", encoding="utf-8")
+        self.events_writer = csv.writer(self.events_file)
+        self.events_writer.writerow(["elapsed_seconds", "event", "task", "cue_number"])
+
+        self.session_meta = {
+            "participant_id": self.subject_input.text().strip(),
+            "task": self.task_combo.currentText(),
+            "montage": self.montage_input.text().strip() or "1",
+            "board": board_label,
+            "channel_labels": channel_labels,
+            "simulated_data": bool(use_demo),
+            "duration_seconds": self.duration_spin.value(),
+            "cue_interval_seconds": self.interval_spin.value(),
+            "expected_cues": (self.duration_spin.value() + self.interval_spin.value() - 1) // self.interval_spin.value(),
+            "recording_started_local": datetime.now().astimezone().isoformat(),
+            "data_file": str(data_path),
+            "events_file": str(events_path),
+            "data_format": "SIMULATED preview rows" if use_demo else "BrainFlow board rows, one sample per CSV row; row names are board_row_N",
+            "note": "SIMULATED DATA ONLY — not acquired from electrodes or an OpenBCI board." if use_demo else "Map board_row_N to EEG/EMG/timestamp/marker channels using the selected BrainFlow board descriptor during preprocessing."
+        }
+        self.meta_path.write_text(json.dumps(self.session_meta, indent=2), encoding="utf-8")
+
+        self.session_active = True
+        self.session_start = time.monotonic()
+        self.last_cue_index = -1
+        self.cue_count = 0
+        self.duration = self.duration_spin.value()
+        self.interval = self.interval_spin.value()
+        self.task_name = self.task_combo.currentText()
+        self.task_display.setText(TASKS[self.task_name])
+        self.ring.set_state(self.interval, 1.0, active=True)
+        self.remaining_label.setText(self._format_time(self.duration))
+        self.progress.setValue(0)
+        self.start_button.setEnabled(False)
+        self.stop_button.setEnabled(True)
+        self.connect_button.setEnabled(False)
+        self.tick.start()
+        self._emit_cue(0.0)
+        self.demo_active = use_demo
+        if use_demo:
+            self.demo_file = data_path.open("w", newline="", encoding="utf-8")
+            self.demo_writer = csv.writer(self.demo_file)
+            self.demo_writer.writerow(header)
+            self.demo_sample_index = 0
+            self.demo_timer.start()
+            self.set_status(f"DEMO ONLY — simulated data saving to {data_path}", "warning")
+        else:
+            self.worker.send("start_recording", data_path=str(data_path), header=header)
+
+    def _emit_cue(self, elapsed):
+        self.cue_count += 1
+        self.last_cue_index = int(elapsed // self.interval)
+        self.events_writer.writerow([f"{elapsed:.3f}", "TASK_CUE", self.task_name, self.cue_count])
+        self.events_file.flush()
+        self.progress_label.setText(f"Cue {self.cue_count} · every {self.interval} seconds")
+        self.task_display.setText(TASKS[self.task_name])
+
+    def update_session(self):
+        if not self.session_active:
+            return
+        elapsed = time.monotonic() - self.session_start
+        remaining = max(0.0, self.duration - elapsed)
+        self.remaining_label.setText(self._format_time(remaining))
+        progress = min(1.0, elapsed / self.duration)
+        self.progress.setValue(int(progress * 1000))
+        if elapsed >= self.duration:
+            self.ring.set_state(0, 0.0, active=False)
+            self.stop_session(completed=True)
+            return
+
+        next_index = int(elapsed // self.interval)
+        if next_index > self.last_cue_index:
+            self._emit_cue(elapsed)
+
+        into_interval = elapsed - (next_index * self.interval)
+        frac_left = max(0.0, 1.0 - (into_interval / self.interval))
+        secs_left = max(1, int(math.ceil(self.interval - into_interval)))
+        self.ring.set_state(secs_left, frac_left, active=True)
+
+    @staticmethod
+    def _format_time(seconds):
+        total = max(0, int(seconds + 0.999))
+        return f"{total // 60:02d}:{total % 60:02d}"
+
+    def stop_session(self, completed=False):
+        if not self.session_active:
+            return
+        elapsed = min(self.duration, time.monotonic() - self.session_start)
+        self.tick.stop()
+        self.session_active = False
+        self.demo_timer.stop()
+        if self.demo_active:
+            if self.demo_file:
+                self.demo_file.flush()
+                self.demo_file.close()
+            self.demo_file = None
+            self.demo_writer = None
+            self.demo_active = False
+        else:
+            self.worker.send("stop_recording")
+        if self.events_file:
+            self.events_file.flush()
+            self.events_file.close()
+            self.events_file = None
+        self.session_meta["recording_ended_local"] = datetime.now().astimezone().isoformat()
+        self.session_meta["actual_duration_seconds"] = round(elapsed, 3)
+        self.session_meta["cue_count"] = self.cue_count
+        self.session_meta["completed_normally"] = bool(completed)
+        self.meta_path.write_text(json.dumps(self.session_meta, indent=2), encoding="utf-8")
+        self.stop_button.setEnabled(False)
+        self.start_button.setEnabled(self.connected or self.demo_checkbox.isChecked())
+        self.connect_button.setEnabled(not self.connected)
+        self.ring.set_state(0 if completed else self.interval,
+                            0.0 if completed else 1.0,
+                            active=False)
+        self.task_display.setText("SESSION COMPLETE" if completed else "SESSION STOPPED")
+        self.progress_label.setText(f"{self.cue_count} cues recorded")
+        prefix = "SIMULATED session" if self.session_meta.get("simulated_data") else "Session"
+        self.set_status(f"{prefix} {'completed' if completed else 'stopped'} · {self.current_data_path}", "success")
+
+    def on_recording_started(self, path):
+        self.set_status(f"Recording to {path}", "success")
+
+    def on_recording_stopped(self, path):
+        pass
+
+    def set_status(self, message, severity="info"):
+        self.status_label.setText(message)
+
+    def show_error(self, message):
+        self.set_status(f"Error: {message}", "error")
+        QMessageBox.critical(self, "Acquisition error", message)
+        self.connect_button.setEnabled(not self.connected)
+
+    def closeEvent(self, event):
+        if self.session_active:
+            self.stop_session(completed=False)
+        self.worker.shutdown()
+        event.accept()
+
+
+def main():
+    app = QApplication(sys.argv)
+    app.setApplicationName("OpenBCI Acquisition")
+    window = MainWindow()
+    window.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()
