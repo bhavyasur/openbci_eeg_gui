@@ -701,8 +701,8 @@ class MainWindow(QMainWindow):
         self.demo_checkbox.setObjectName("demoCheck")
         root.addWidget(self.demo_checkbox)
 
-        font_stack = '"SF Pro Text", "Helvetica Neue", "Segoe UI", Arial, sans-serif'
-        mono_stack = '"SF Mono", "Menlo", "Consolas", monospace'
+        font_stack = '".AppleSystemUIFont", "Helvetica Neue", Arial, sans-serif'
+        mono_stack = '"Menlo", "Monaco", "Courier New", monospace'
 
         self.setStyleSheet(f"""
             QMainWindow, QWidget {{
