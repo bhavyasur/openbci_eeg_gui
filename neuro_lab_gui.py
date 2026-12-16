@@ -36,7 +36,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import Qt, QTimer, Signal, QObject, QRectF
+from PySide6.QtCore import Qt, QTimer, Signal, QObject, QRectF, QEvent
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QFrame, QListView, QGridLayout, QHBoxLayout, QLabel,
@@ -81,30 +81,52 @@ BOARD_OPTIONS = {
 MONTAGE_CHANNELS = {
     "1": ["F3", "F4", "Fz", "FCz", "Cz", "CPz", "EMG Trap", "EMG Delt"],
     "2": ["C3", "C4", "Cz", "P3", "P4", "Pz", "EMG Trap", "EMG Delt"],
+    "3": ["CH 1", "CH 2", "CH 3", "CH 4", "CH 5", "CH 6", "EMG 7", "EMG 8"],
 }
 
+DEFAULT_CUSTOM_TYPES = ["EEG", "EEG", "EEG", "EEG", "EEG", "EEG", "EMG", "EMG"]
+
 # ADS1299 gain code 6 is the Cyton's normal 24x default. Preserve that gain
-# while changing only the requested SRB2 routing.
+# while changing only the requested SRB2 / power-down routing.
 CYTON_GAIN_CODE = 6
 CYTON_BIAS_INCLUDE = 1
 
 
-def build_cyton_channel_command(channel: int, srb2_enabled: bool) -> str:
+def build_cyton_channel_command(
+    channel: int,
+    srb2_enabled: bool,
+    enabled: bool = True,
+) -> str:
     """Build an OpenBCI Cyton ADS1299 channel-setting command.
 
-    EEG channels 1-6 use SRB2. EMG channels 7-8 keep SRB2 open and SRB1
-    disconnected so the channel's IN- pin remains its differential input.
+    Enabled EEG (referential) channels use SRB2. Enabled EMG (bipolar) channels
+    keep SRB2 open and SRB1 disconnected so IN- remains the channel's
+    differential input. Disabled channels (used in Montage 3 testing) are
+    powered down (power_down=1) and disconnected from bias and SRB2.
     """
     if channel not in range(1, 9):
         raise ValueError("Cyton channel must be between 1 and 8")
-    srb2 = 1 if srb2_enabled else 0
-    # x + channel + power-up + gain + normal input + bias + SRB2 + SRB1 + X
-    return f"x{channel}0{CYTON_GAIN_CODE}0{CYTON_BIAS_INCLUDE}{srb2}0X"
+    power_down = 0 if enabled else 1
+    bias = CYTON_BIAS_INCLUDE if enabled else 0
+    srb2 = 1 if (enabled and srb2_enabled) else 0
+    # x + channel + power-down + gain + normal input + bias + SRB2 + SRB1 + X
+    return f"x{channel}{power_down}{CYTON_GAIN_CODE}0{bias}{srb2}0X"
 
 
 SCALE_OPTIONS_UV = ["Auto", "±50 µV", "±100 µV", "±200 µV", "±500 µV"]
 
 APP_TITLE = "OPENBCI EEG / EMG ACQUISITION"
+
+
+class NoWheelFilter(QObject):
+    """Prevents mouse-wheel scrolling on Windows from changing unfocused QComboBox/QSpinBox values."""
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Wheel and isinstance(obj, (QComboBox, QSpinBox)):
+            if not obj.hasFocus():
+                event.ignore()
+                return True
+        return super().eventFilter(obj, event)
 
 
 def safe_name(value: str) -> str:
@@ -211,6 +233,8 @@ class BoardWorker(QObject):
                 cmd = self.commands.get(timeout=0.04)
                 if cmd.name == "connect":
                     self._connect(**cmd.payload)
+                elif cmd.name == "configure_channels":
+                    self._configure_cyton_references(**cmd.payload)
                 elif cmd.name == "start_recording":
                     self._start_recording(**cmd.payload)
                 elif cmd.name == "stop_recording":
@@ -261,14 +285,20 @@ class BoardWorker(QObject):
         except Exception:
             self.sampling_rate = 250
 
-    def _connect(self, board_label: str, port: str):
+    def _connect(
+        self,
+        board_label: str,
+        port: str,
+        channel_enabled: Optional[list[bool]] = None,
+        channel_srb2: Optional[list[bool]] = None,
+    ):
         if BoardShim is None:
             raise RuntimeError("BrainFlow is not installed. Run: pip install -r requirements.txt")
         if self.board is not None:
             raise RuntimeError("A board is already connected.")
         _, self.board_id = BOARD_OPTIONS[board_label]
         if self.board_id != 0:
-            raise RuntimeError("This fixed 8-channel montage/reference setup is configured only for the OpenBCI Cyton.")
+            raise RuntimeError("This 8-channel montage/reference setup is configured only for the OpenBCI Cyton.")
         self.board_label = board_label
         params = BrainFlowInputParams()
         params.serial_port = port.strip()
@@ -281,9 +311,11 @@ class BoardWorker(QObject):
                 raise RuntimeError(
                     f"Expected 8 Cyton EEG/EMG inputs, but BrainFlow reported {len(self.eeg_channels)}."
                 )
-            # Configure the ADS1299 before streaming so the hardware, not just
-            # the GUI labels, uses the requested EEG/EMG reference topology.
-            self._configure_cyton_references()
+            self._configure_cyton_references(
+                channel_enabled=channel_enabled,
+                channel_srb2=channel_srb2,
+                emit_status=False,
+            )
             self.board.start_stream(45000)
         except Exception:
             try:
@@ -297,22 +329,36 @@ class BoardWorker(QObject):
         self.connected.emit(True, len(self.eeg_channels))
         self.status.emit(f"Connected to {board_label} on {port}", "success")
 
-    def _configure_cyton_references(self):
+    def _configure_cyton_references(
+        self,
+        channel_enabled: Optional[list[bool]] = None,
+        channel_srb2: Optional[list[bool]] = None,
+        emit_status: bool = True,
+    ):
         if self.board is None or self.board_id != 0:
-            raise RuntimeError("The fixed EEG/EMG reference setup requires an 8-channel OpenBCI Cyton.")
+            raise RuntimeError("The EEG/EMG reference setup requires an 8-channel OpenBCI Cyton.")
 
+        enabled_flags = channel_enabled if (channel_enabled and len(channel_enabled) == 8) else [True] * 8
+        srb2_flags = (
+            channel_srb2
+            if (channel_srb2 and len(channel_srb2) == 8)
+            else [(ch <= 6) for ch in range(1, 9)]
+        )
         for channel in range(1, 9):
             command = build_cyton_channel_command(
                 channel=channel,
-                srb2_enabled=(channel <= 6),
+                srb2_enabled=srb2_flags[channel - 1],
+                enabled=enabled_flags[channel - 1],
             )
             response = self.board.config_board(command)
             if isinstance(response, str) and "Failure" in response:
                 raise RuntimeError(
-                    f"OpenBCI rejected the reference configuration for channel {channel}: {response}"
+                    f"OpenBCI rejected the configuration for channel {channel}: {response}"
                 )
             # Firmware v0/v1 requires >10 ms between channel-setting commands.
             time.sleep(0.025)
+        if emit_status:
+            self.status.emit("Updated Cyton ADS1299 channel & reference setup", "success")
 
     def _start_recording(self, data_path: str):
         if self.board is None:
@@ -523,7 +569,7 @@ class CountdownRing(QFrame):
 
 
 class DemoWaveform(QFrame):
-    """Multi-channel trace viewer using the selected fixed montage labels."""
+    """Multi-channel trace viewer using the selected montage's active channels."""
 
     PALETTE = [
         "#55d4df", "#78dca7", "#e8bd70", "#b69be8",
@@ -535,6 +581,7 @@ class DemoWaveform(QFrame):
         self.setObjectName("waveform")
         self.num_channels = 8
         self.labels = [f"CH {i + 1}" for i in range(self.num_channels)]
+        self.colors = [self.PALETTE[i % len(self.PALETTE)] for i in range(self.num_channels)]
         self.samples = [[] for _ in range(self.num_channels)]
         self.hardware_mode = False
         self.scale_mode = "Auto"
@@ -557,19 +604,30 @@ class DemoWaveform(QFrame):
         }
         return mapping.get(self.scale_mode)
 
-    def set_channels(self, labels: list[str], hardware_mode: bool = False):
+    def set_channels(
+        self,
+        labels: list[str],
+        hardware_mode: bool = False,
+        colors: Optional[list[str]] = None,
+    ):
         self.labels = labels if labels else ["CH 1"]
         self.num_channels = len(self.labels)
+        if colors and len(colors) == self.num_channels:
+            self.colors = list(colors)
+        else:
+            self.colors = [self.PALETTE[i % len(self.PALETTE)] for i in range(self.num_channels)]
         self.samples = [[] for _ in range(self.num_channels)]
         self.hardware_mode = hardware_mode
         self._update_height()
         self.update()
 
-    def set_labels(self, labels: list[str]):
+    def set_labels(self, labels: list[str], colors: Optional[list[str]] = None):
         if len(labels) != self.num_channels:
-            self.set_channels(labels, self.hardware_mode)
+            self.set_channels(labels, self.hardware_mode, colors=colors)
             return
         self.labels = labels
+        if colors and len(colors) == self.num_channels:
+            self.colors = list(colors)
         self.update()
 
     def push(self, values: list[float], hardware_mode: bool = False):
@@ -627,7 +685,7 @@ class DemoWaveform(QFrame):
             fixed_uv = self._fixed_uv_half_span()
 
             for channel in range(self.num_channels):
-                color = QColor(self.PALETTE[channel % len(self.PALETTE)])
+                color = QColor(self.colors[channel % len(self.colors)])
                 lane_top = rect.top() + top_offset + channel * lane_h
                 lane_bottom = lane_top + lane_h
                 ymid = lane_top + lane_h / 2.0
@@ -680,7 +738,7 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(APP_TITLE)
-        self.resize(1120, 860)
+        self.resize(1160, 860)
         self.worker = BoardWorker()
         self.worker.status.connect(self.set_status)
         self.worker.connected.connect(self.on_connected)
@@ -708,7 +766,17 @@ class MainWindow(QMainWindow):
         self.events_file = None
         self.events_writer = None
         self.session_meta = {}
+
+        # Montage 3 (custom/test) state
+        self.channel_enabled: list[bool] = [True] * 8
+        self.channel_types: list[str] = list(DEFAULT_CUSTOM_TYPES)
+        self.custom_labels: list[str] = list(MONTAGE_CHANNELS["3"])
         self.channel_label_widgets: list[QLabel] = []
+        self.channel_checkboxes: list[QCheckBox] = []
+        self.channel_type_combos: list[QComboBox] = []
+        self.channel_name_edits: list[QLineEdit] = []
+        self.channel_cards: list[QFrame] = []
+
         self.output_root = Path.home() / "Documents" / "NeuroLabRecordings"
 
         self.tick = QTimer(self)
@@ -719,6 +787,7 @@ class MainWindow(QMainWindow):
         self.demo_timer.timeout.connect(self.update_demo_data)
 
         self._build_ui()
+        self._apply_strong_focus_to_inputs()
         self.demo_checkbox.toggled.connect(self.on_demo_toggled)
         self.rebuild_channel_inputs(8, hardware_mode=False)
         self.refresh_ports()
@@ -726,10 +795,15 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _configure_combo_popup(combo: QComboBox):
+        combo.setFocusPolicy(Qt.StrongFocus)
         popup = QListView(combo)
         popup.setObjectName("comboPopup")
         popup.setUniformItemSizes(True)
         combo.setView(popup)
+
+    def _apply_strong_focus_to_inputs(self):
+        for widget in (*self.findChildren(QComboBox), *self.findChildren(QSpinBox)):
+            widget.setFocusPolicy(Qt.StrongFocus)
 
     def _build_ui(self):
         scroll = QScrollArea()
@@ -740,7 +814,7 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(scroll)
 
         central = QWidget()
-        central.setMinimumWidth(720)
+        central.setMinimumWidth(760)
         scroll.setWidget(central)
         root = QVBoxLayout(central)
         root.setContentsMargins(28, 22, 28, 22)
@@ -806,6 +880,7 @@ class MainWindow(QMainWindow):
         self.montage_combo = QComboBox()
         self.montage_combo.addItem("Montage 1", "1")
         self.montage_combo.addItem("Montage 2", "2")
+        self.montage_combo.addItem("Montage 3 (Custom / Test)", "3")
         self._configure_combo_popup(self.montage_combo)
         self.montage_combo.currentIndexChanged.connect(self.on_montage_changed)
 
@@ -816,15 +891,17 @@ class MainWindow(QMainWindow):
         self.duration_spin = QSpinBox()
         self.duration_spin.setRange(10, 3600)
         self.duration_spin.setValue(140)
+        self.duration_spin.setFocusPolicy(Qt.StrongFocus)
 
         self.interval_spin = QSpinBox()
         self.interval_spin.setRange(1, 60)
         self.interval_spin.setValue(5)
+        self.interval_spin.setFocusPolicy(Qt.StrongFocus)
         self.interval_spin.valueChanged.connect(self.on_interval_changed)
 
         left_layout.addWidget(QLabel("Participant ID"))
         left_layout.addWidget(self.subject_input)
-        left_layout.addWidget(QLabel("Fixed electrode montage"))
+        left_layout.addWidget(QLabel("Electrode montage"))
         left_layout.addWidget(self.montage_combo)
         left_layout.addWidget(QLabel("Experimental task"))
         left_layout.addWidget(self.task_combo)
@@ -844,7 +921,8 @@ class MainWindow(QMainWindow):
         left_layout.addLayout(row)
 
         ch_header = QHBoxLayout()
-        ch_header.addWidget(self.section_label("FIXED CHANNEL MAP"))
+        self.channel_map_section = self.section_label("FIXED CHANNEL MAP")
+        ch_header.addWidget(self.channel_map_section)
         ch_header.addStretch()
         left_layout.addLayout(ch_header)
 
@@ -864,7 +942,7 @@ class MainWindow(QMainWindow):
         choose_dir.clicked.connect(self.choose_folder)
         left_layout.addWidget(self.output_label)
         left_layout.addWidget(choose_dir)
-        content.addWidget(left, 35)
+        content.addWidget(left, 38)
 
         right = QFrame()
         right.setObjectName("panel")
@@ -916,7 +994,7 @@ class MainWindow(QMainWindow):
 
         self.waveform = DemoWaveform()
         right_layout.addWidget(self.waveform, 1)
-        content.addWidget(right, 65)
+        content.addWidget(right, 62)
         root.addLayout(content, 1)
 
         controls = QHBoxLayout()
@@ -941,10 +1019,12 @@ class MainWindow(QMainWindow):
         self.status_label.setObjectName("status")
         root.addWidget(self.status_label)
 
-        note = QLabel("Cyton setup: EEG CH 1–6 → SRB2 · EMG CH 7–8 → differential IN+/IN− · Verify electrode wiring and signal quality before each participant.")
-        note.setObjectName("muted")
-        note.setAlignment(Qt.AlignCenter)
-        root.addWidget(note)
+        self.setup_note = QLabel(
+            "Cyton setup: EEG CH 1–6 → SRB2 · EMG CH 7–8 → differential IN+/IN− · Verify electrode wiring and signal quality before each participant."
+        )
+        self.setup_note.setObjectName("muted")
+        self.setup_note.setAlignment(Qt.AlignCenter)
+        root.addWidget(self.setup_note)
 
         self.demo_checkbox = QCheckBox("Demo mode — simulated signals, no board required")
         self.demo_checkbox.setChecked(True)
@@ -1075,6 +1155,29 @@ class MainWindow(QMainWindow):
                 border-radius: 8px;
                 font-size: 11px;
             }}
+            QComboBox#chTypeCombo {{
+                padding: 2px 18px 2px 6px;
+                min-height: 16px;
+                border-radius: 6px;
+                font-size: 11px;
+                font-weight: 700;
+                background-color: #13242d;
+                border: 1px solid #2a4550;
+            }}
+            QComboBox#chTypeCombo:disabled {{
+                color: #5b7078;
+                background-color: #0d181e;
+                border-color: #1e3139;
+            }}
+            QComboBox#chTypeCombo::drop-down {{
+                width: 16px;
+            }}
+            QComboBox#chTypeCombo::down-arrow {{
+                border-left: 4px solid transparent;
+                border-right: 4px solid transparent;
+                border-top: 5px solid #9cb0b8;
+                margin-right: 5px;
+            }}
             QLineEdit:hover, QComboBox:hover, QSpinBox:hover,
             QLineEdit:focus, QComboBox:focus, QSpinBox:focus {{
                 border-color: #20afc2;
@@ -1108,8 +1211,8 @@ class MainWindow(QMainWindow):
                 selection-color: #07191d;
             }}
             QComboBox QAbstractItemView::item {{
-                min-height: 30px;
-                padding: 6px 10px;
+                min-height: 28px;
+                padding: 5px 8px;
                 border-radius: 7px;
             }}
             QComboBox QAbstractItemView::item:hover {{
@@ -1161,6 +1264,11 @@ class MainWindow(QMainWindow):
                 border: 1px solid #263e48;
                 border-radius: 10px;
             }}
+            QFrame#chCardDisabled {{
+                background-color: #0b1419;
+                border: 1px solid #1b2c34;
+                border-radius: 10px;
+            }}
             QLabel#chTag {{
                 color: #8aa2ac;
                 font-size: 11px;
@@ -1174,6 +1282,25 @@ class MainWindow(QMainWindow):
                 font-size: 12px;
                 font-weight: 600;
                 color: #f2f8f9;
+            }}
+            QLineEdit#chNameEdit {{
+                background-color: #13242d;
+                border: 1px solid #2a4550;
+                border-radius: 6px;
+                padding: 2px 6px;
+                min-height: 16px;
+                font-size: 12px;
+                font-weight: 600;
+                color: #f2f8f9;
+            }}
+            QLineEdit#chNameEdit:disabled {{
+                color: #5b7078;
+                background-color: #0d181e;
+                border-color: #1e3139;
+            }}
+            QCheckBox#chCheck {{
+                background: transparent;
+                spacing: 0px;
             }}
             QPushButton {{
                 background-color: #223943;
@@ -1249,51 +1376,201 @@ class MainWindow(QMainWindow):
     def on_scale_changed(self, mode: str):
         self.waveform.set_scale_mode(mode)
 
+    def is_custom_montage(self) -> bool:
+        return hasattr(self, "montage_combo") and self.montage_combo.currentData() == "3"
+
+    def get_effective_channel_enabled(self) -> list[bool]:
+        if self.is_custom_montage():
+            return list(self.channel_enabled)
+        return [True] * 8
+
+    def get_effective_channel_types(self) -> list[str]:
+        if self.is_custom_montage():
+            return list(self.channel_types)
+        return list(DEFAULT_CUSTOM_TYPES)
+
+    def get_effective_channel_srb2(self) -> list[bool]:
+        """Return True for EEG (referential via SRB2), False for EMG (bipolar IN+/IN-)."""
+        return [modality == "EEG" for modality in self.get_effective_channel_types()]
+
+    def get_active_channel_indices(self) -> list[int]:
+        flags = self.get_effective_channel_enabled()
+        return [i for i, enabled in enumerate(flags) if enabled]
+
+    def get_channel_labels(self) -> list[str]:
+        montage_id = str(self.montage_combo.currentData() if hasattr(self, "montage_combo") else "1")
+        if montage_id == "3":
+            if self.channel_name_edits:
+                return [
+                    edit.text().strip() or f"CH {idx + 1}"
+                    for idx, edit in enumerate(self.channel_name_edits)
+                ]
+            return list(self.custom_labels)
+        return list(MONTAGE_CHANNELS.get(montage_id, MONTAGE_CHANNELS["1"]))
+
+    def get_active_channel_labels(self) -> list[str]:
+        all_labels = self.get_channel_labels()
+        return [all_labels[i] for i in self.get_active_channel_indices()]
+
+    def get_active_channel_colors(self) -> list[str]:
+        return [
+            DemoWaveform.PALETTE[i % len(DemoWaveform.PALETTE)]
+            for i in self.get_active_channel_indices()
+        ]
+
+    def _update_setup_note(self):
+        if self.is_custom_montage():
+            self.setup_note.setText(
+                "Custom test setup: EEG channels → SRB2 (referential) · EMG channels → differential IN+/IN− (bipolar) · Verify electrode wiring before testing."
+            )
+        else:
+            self.setup_note.setText(
+                "Cyton setup: EEG CH 1–6 → SRB2 · EMG CH 7–8 → differential IN+/IN− · Verify electrode wiring and signal quality before each participant."
+            )
+
     def rebuild_channel_inputs(self, count: int = 8, hardware_mode: bool = False):
-        """Render the fixed eight-channel map for the selected montage."""
+        """Render the 8-channel map (fixed labels for Montages 1-2; toggleable/EEG-EMG selectable/editable for Montage 3)."""
         while self.channel_grid_layout.count():
             item = self.channel_grid_layout.takeAt(0)
             if item.widget():
                 item.widget().deleteLater()
         self.channel_label_widgets.clear()
+        self.channel_checkboxes.clear()
+        self.channel_type_combos.clear()
+        self.channel_name_edits.clear()
+        self.channel_cards.clear()
+
+        custom = self.is_custom_montage()
+        self.channel_map_section.setText("CUSTOM CHANNEL MAP (EEG = REF · EMG = BIPOLAR)" if custom else "FIXED CHANNEL MAP")
+        self._update_setup_note()
 
         labels = self.get_channel_labels()
         cols = 2
         for idx, channel_name in enumerate(labels):
             row_idx = idx // cols
             col_idx = idx % cols
-            color_hex = DemoWaveform.PALETTE[idx % len(DemoWaveform.PALETTE)]
+            enabled = self.channel_enabled[idx] if custom else True
+            color_hex = DemoWaveform.PALETTE[idx % len(DemoWaveform.PALETTE)] if enabled else "#465860"
 
             card = QFrame()
-            card.setObjectName("chCard")
+            card.setObjectName("chCard" if enabled else "chCardDisabled")
             card_lay = QHBoxLayout(card)
-            card_lay.setContentsMargins(8, 4, 6, 4)
-            card_lay.setSpacing(6)
+            card_lay.setContentsMargins(7, 4, 6, 4)
+            card_lay.setSpacing(5)
+
+            if custom:
+                cb = QCheckBox()
+                cb.setObjectName("chCheck")
+                cb.setChecked(enabled)
+                cb.setEnabled(not self.session_active)
+                cb.toggled.connect(lambda checked, ch_idx=idx: self._on_channel_toggled(ch_idx, checked))
+                card_lay.addWidget(cb)
+                self.channel_checkboxes.append(cb)
 
             dot = QLabel("●")
             dot.setStyleSheet(f"color: {color_hex}; font-size: 10px; background: transparent;")
             tag = QLabel(f"CH {idx + 1}")
             tag.setObjectName("chTag")
-            name = QLabel(channel_name)
-            name.setObjectName("chName")
-
             card_lay.addWidget(dot)
             card_lay.addWidget(tag)
-            card_lay.addWidget(name, 1)
+
+            if custom:
+                type_combo = QComboBox()
+                type_combo.setObjectName("chTypeCombo")
+                type_combo.addItem("EEG", "EEG")
+                type_combo.addItem("EMG", "EMG")
+                type_combo.setCurrentIndex(0 if self.channel_types[idx] == "EEG" else 1)
+                type_combo.setToolTip("EEG = Referential (SRB2 enabled) · EMG = Bipolar (IN+/IN− differential)")
+                type_combo.setEnabled(enabled and not self.session_active)
+                self._configure_combo_popup(type_combo)
+                type_combo.currentIndexChanged.connect(
+                    lambda _i, ch_idx=idx, box=type_combo: self._on_channel_type_changed(ch_idx, box.currentData())
+                )
+                card_lay.addWidget(type_combo)
+                self.channel_type_combos.append(type_combo)
+
+                edit = QLineEdit(channel_name)
+                edit.setObjectName("chNameEdit")
+                edit.setPlaceholderText(f"CH {idx + 1}")
+                edit.setEnabled(enabled and not self.session_active)
+                edit.textChanged.connect(lambda text, ch_idx=idx: self._on_custom_label_changed(ch_idx, text))
+                card_lay.addWidget(edit, 1)
+                self.channel_name_edits.append(edit)
+            else:
+                name = QLabel(channel_name)
+                name.setObjectName("chName")
+                card_lay.addWidget(name, 1)
+                self.channel_label_widgets.append(name)
+
             self.channel_grid_layout.addWidget(card, row_idx, col_idx)
-            self.channel_label_widgets.append(name)
+            self.channel_cards.append(card)
 
-        self.waveform.set_channels(labels, hardware_mode=hardware_mode)
+        self.waveform.set_channels(
+            self.get_active_channel_labels(),
+            hardware_mode=hardware_mode,
+            colors=self.get_active_channel_colors(),
+        )
 
-    def get_channel_labels(self) -> list[str]:
-        montage_id = self.montage_combo.currentData() if hasattr(self, "montage_combo") else "1"
-        return list(MONTAGE_CHANNELS.get(str(montage_id), MONTAGE_CHANNELS["1"]))
+    def _on_channel_toggled(self, idx: int, checked: bool):
+        if not checked and sum(self.channel_enabled) <= 1:
+            self.channel_checkboxes[idx].blockSignals(True)
+            self.channel_checkboxes[idx].setChecked(True)
+            self.channel_checkboxes[idx].blockSignals(False)
+            self.set_status("At least one channel must remain enabled.", "warning")
+            return
+
+        self.channel_enabled[idx] = checked
+        self.rebuild_channel_inputs(8, hardware_mode=self.connected)
+        if self.connected and not self.session_active:
+            self.worker.send(
+                "configure_channels",
+                channel_enabled=self.get_effective_channel_enabled(),
+                channel_srb2=self.get_effective_channel_srb2(),
+            )
+
+    def _on_channel_type_changed(self, idx: int, modality: str):
+        if modality not in ("EEG", "EMG"):
+            return
+        self.channel_types[idx] = modality
+
+        # Auto-swap untouched default placeholder names between CH N and EMG N
+        current_label = self.custom_labels[idx].strip()
+        default_eeg = f"CH {idx + 1}"
+        default_emg = f"EMG {idx + 1}"
+        if modality == "EMG" and current_label == default_eeg:
+            self.custom_labels[idx] = default_emg
+            if idx < len(self.channel_name_edits):
+                self.channel_name_edits[idx].setText(default_emg)
+        elif modality == "EEG" and current_label == default_emg:
+            self.custom_labels[idx] = default_eeg
+            if idx < len(self.channel_name_edits):
+                self.channel_name_edits[idx].setText(default_eeg)
+
+        if self.connected and not self.session_active:
+            self.worker.send(
+                "configure_channels",
+                channel_enabled=self.get_effective_channel_enabled(),
+                channel_srb2=self.get_effective_channel_srb2(),
+            )
+        else:
+            mode_desc = "Referential (SRB2)" if modality == "EEG" else "Bipolar (IN+/IN−)"
+            self.set_status(f"CH {idx + 1} set to {modality} — {mode_desc}", "info")
+
+    def _on_custom_label_changed(self, idx: int, text: str):
+        self.custom_labels[idx] = text.strip() or f"CH {idx + 1}"
+        self.waveform.set_labels(
+            self.get_active_channel_labels(),
+            colors=self.get_active_channel_colors(),
+        )
 
     def on_montage_changed(self, _index: int = 0):
-        labels = self.get_channel_labels()
-        for widget, label in zip(self.channel_label_widgets, labels):
-            widget.setText(label)
-        self.waveform.set_labels(labels)
+        self.rebuild_channel_inputs(8, hardware_mode=self.connected)
+        if self.connected and not self.session_active:
+            self.worker.send(
+                "configure_channels",
+                channel_enabled=self.get_effective_channel_enabled(),
+                channel_srb2=self.get_effective_channel_srb2(),
+            )
 
     def on_interval_changed(self, value: int):
         if not self.session_active:
@@ -1330,8 +1607,14 @@ class MainWindow(QMainWindow):
                                 "Choose the OpenBCI dongle's serial port. Connect the dongle before refreshing ports.")
             return
         self.connect_button.setEnabled(False)
-        self.set_status("Connecting and applying the fixed EEG/EMG reference setup…", "info")
-        self.worker.send("connect", board_label=board, port=port)
+        self.set_status("Connecting and applying the EEG/EMG channel & reference setup…", "info")
+        self.worker.send(
+            "connect",
+            board_label=board,
+            port=port,
+            channel_enabled=self.get_effective_channel_enabled(),
+            channel_srb2=self.get_effective_channel_srb2(),
+        )
 
     def on_connected(self, value: bool, num_channels: int = 8):
         self.connected = value
@@ -1339,7 +1622,7 @@ class MainWindow(QMainWindow):
             self.demo_checkbox.setChecked(False)
             self.rebuild_channel_inputs(8, hardware_mode=True)
         else:
-            self.rebuild_channel_inputs(8, hardware_mode=self.demo_checkbox.isChecked())
+            self.rebuild_channel_inputs(8, hardware_mode=False)
 
         self.connection_badge.setText("●  CONNECTED" if value else "●  DISCONNECTED")
         self.connection_badge.setObjectName("connected" if value else "disconnected")
@@ -1354,7 +1637,10 @@ class MainWindow(QMainWindow):
 
     def on_board_samples(self, chunk: list[list[float]]):
         if not self.demo_active:
-            self.waveform.push_chunk(chunk)
+            active_indices = self.get_active_channel_indices()
+            filtered_chunk = [chunk[i] for i in active_indices if i < len(chunk)]
+            if filtered_chunk:
+                self.waveform.push_chunk(filtered_chunk)
 
     def _paths_for_session(self):
         subject = safe_name(self.subject_input.text())
@@ -1381,14 +1667,26 @@ class MainWindow(QMainWindow):
             return
         t = self.demo_sample_index / 250.0
         n_chs = 8
+        enabled_flags = self.get_effective_channel_enabled()
+        types = self.get_effective_channel_types()
         values = []
         for ch in range(n_chs):
+            if not enabled_flags[ch]:
+                values.append(0.0)
+                continue
             noise = random.uniform(-0.16, 0.16)
-            signal = 0.52 * math.sin(2 * math.pi * (8 + ch * 2) * t + ch) + noise
+            if types[ch] == "EMG":
+                # Higher-frequency bursty trace for simulated EMG channels
+                signal = 0.35 * math.sin(2 * math.pi * (32 + ch * 5) * t + ch) + noise * 1.4
+            else:
+                signal = 0.52 * math.sin(2 * math.pi * (8 + ch * 2) * t + ch) + noise
             if self.task_name == "Eye Blinks" and int(t) % 5 == 0 and (t % 5) < 0.45:
                 signal += 1.2 * math.exp(-((t % 5) - 0.18) ** 2 / 0.012)
             values.append(signal)
-        self.waveform.push(values, hardware_mode=False)
+
+        active_values = [values[i] for i in self.get_active_channel_indices()]
+        self.waveform.push(active_values, hardware_mode=False)
+
         if self.demo_file:
             row_str = format_openbci_row(
                 sample_idx=float(self.demo_sample_index % 256),
@@ -1401,6 +1699,14 @@ class MainWindow(QMainWindow):
             )
             self.demo_file.write(row_str + "\n")
         self.demo_sample_index += 10
+
+    def _set_channel_controls_locked(self, locked: bool):
+        for idx, cb in enumerate(self.channel_checkboxes):
+            cb.setEnabled(not locked)
+        for idx, box in enumerate(self.channel_type_combos):
+            box.setEnabled((not locked) and self.channel_enabled[idx])
+        for idx, edit in enumerate(self.channel_name_edits):
+            edit.setEnabled((not locked) and self.channel_enabled[idx])
 
     def start_session(self):
         use_demo = self.demo_checkbox.isChecked()
@@ -1416,6 +1722,11 @@ class MainWindow(QMainWindow):
         data_path, events_path, meta_path = self._paths_for_session()
         board_label = "SIMULATED (no hardware)" if use_demo else self.board_combo.currentText()
         channel_labels = self.get_channel_labels()
+        enabled_flags = self.get_effective_channel_enabled()
+        channel_types = self.get_effective_channel_types()
+        srb2_flags = self.get_effective_channel_srb2()
+        active_indices = self.get_active_channel_indices()
+        active_labels = self.get_active_channel_labels()
 
         self.current_data_path = data_path
         self.current_events_path = events_path
@@ -1431,18 +1742,24 @@ class MainWindow(QMainWindow):
             "board": board_label,
             "sampling frequency": "250 Hz",
             "channel_labels": channel_labels,
+            "channel_types": channel_types,
+            "active_channel_indices": active_indices,
+            "active_channel_labels": active_labels,
             "channel_reference": {
-                "channels_1_to_6": "SRB2 enabled (common reference)",
-                "channels_7_to_8": "Differential input: SRB2 disabled and SRB1 disconnected; IN- is the channel's second/bipolar input",
+                "EEG_channels": "Referential: SRB2 enabled (common reference)",
+                "EMG_channels": "Bipolar / differential: SRB2 disabled and SRB1 disconnected; IN- is the channel's second/bipolar input",
                 "hardware_applied": not use_demo,
             },
             "hardware_channel_configuration": [
                 {
                     "channel": channel,
+                    "enabled": enabled_flags[channel - 1],
+                    "modality": channel_types[channel - 1],
+                    "reference_mode": "referential (SRB2)" if srb2_flags[channel - 1] else "bipolar (IN+/IN-)",
                     "gain": 24,
-                    "input_mode": "normal electrode input",
-                    "bias_included": True,
-                    "srb2_enabled": channel <= 6,
+                    "input_mode": "normal electrode input" if enabled_flags[channel - 1] else "powered down",
+                    "bias_included": enabled_flags[channel - 1],
+                    "srb2_enabled": enabled_flags[channel - 1] and srb2_flags[channel - 1],
                     "srb1_enabled": False,
                 }
                 for channel in range(1, 9)
@@ -1478,6 +1795,7 @@ class MainWindow(QMainWindow):
         self.stop_button.setEnabled(True)
         self.connect_button.setEnabled(False)
         self.montage_combo.setEnabled(False)
+        self._set_channel_controls_locked(True)
         self.tick.start()
         self._emit_cue(0.0)
         self.demo_active = use_demo
@@ -1554,6 +1872,7 @@ class MainWindow(QMainWindow):
         self.start_button.setEnabled(self.connected or self.demo_checkbox.isChecked())
         self.connect_button.setEnabled(not self.connected)
         self.montage_combo.setEnabled(True)
+        self._set_channel_controls_locked(False)
         self.ring.set_state(0 if completed else self.interval,
                             0.0 if completed else 1.0,
                             active=False)
@@ -1586,6 +1905,8 @@ class MainWindow(QMainWindow):
 def main():
     app = QApplication(sys.argv)
     app.setApplicationName("OpenBCI Acquisition")
+    wheel_filter = NoWheelFilter(app)
+    app.installEventFilter(wheel_filter)
     window = MainWindow()
     window.show()
     sys.exit(app.exec())
